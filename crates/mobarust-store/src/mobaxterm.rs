@@ -395,7 +395,7 @@ pub fn use_agent_for_missing_keys(
             && !key_exists(key_ref)
         {
             missing.push(key_ref.clone());
-            *auth = AuthMethod::Agent;
+            *auth = AuthMethod::KeyboardInteractivePrompt;
         }
     }
     for candidate in &mut preview.candidates {
@@ -408,7 +408,7 @@ pub fn use_agent_for_missing_keys(
         if !missing.is_empty() {
             let notes = session.notes.get_or_insert_with(String::new);
             notes.push_str(&format!(
-                " Not found on this computer: {}. Copy the key there and select it; the SSH agent is used until then.",
+                " Not found on this computer: {}. Copy the key there and select it; you are asked for a password until then.",
                 missing.join(", ")
             ));
         }
@@ -608,7 +608,7 @@ fn unescape(value: &str) -> String {
 fn key_auth(path: &str) -> (AuthMethod, Option<String>) {
     let file = path.rsplit(['\\', '/']).next().unwrap_or_default().trim();
     if file.is_empty() || file.chars().any(char::is_control) {
-        return (AuthMethod::Agent, None);
+        return (AuthMethod::KeyboardInteractivePrompt, None);
     }
     (
         AuthMethod::PrivateKey {
@@ -1002,7 +1002,7 @@ Legacy serial=#131#8%-2%100115200%3%0%0%1%2%COM2#monospace";
         let mut preview = parse_mobaxterm_sessions(&text, &[]);
         use_agent_for_missing_keys(&mut preview, |key| key == "~/.ssh/jump_ed25519");
         let cafe = &preview.candidates[0].session;
-        assert_eq!(cafe.auth, AuthMethod::Agent);
+        assert_eq!(cafe.auth, AuthMethod::KeyboardInteractivePrompt);
         assert!(
             cafe.notes
                 .as_deref()

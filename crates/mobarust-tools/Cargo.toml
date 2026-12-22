@@ -1,0 +1,18 @@
+[package]
+name = "mobarust-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "SSH key generation, Wake-on-LAN and subnet discovery for MobaRust"
+
+[dependencies]
+mobarust-network = { path = "../mobarust-network" }
+russh.workspace = true
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+rand_core = { version = "0.10", default-features = false }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

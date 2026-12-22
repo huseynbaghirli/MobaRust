@@ -2,6 +2,7 @@ import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, use
 import type { RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { RemoteFramebufferQueue } from "./remote-desktop-framebuffer";
 import { listen, type Event as TauriEvent, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
@@ -12,7 +13,13 @@ import {
   experimentalDesktopTargetError,
 } from "./connection-safety";
 import { parseQuickConnectUri } from "./connection-uri";
-import { applyRemoteEditorInput, countTextMatches, highlightRemoteCode, remoteEditorLanguage, remoteEditorSaveNotice, reloadRemoteEditorDocument, replaceTextMatches } from "./remote-editor";
+import { applyRemoteEditorInput, highlightRemoteCode, remoteEditorLanguage, remoteEditorSaveNotice, reloadRemoteEditorDocument, type RemoteEditorLanguage } from "./remote-editor";
+import {
+  changeCase, convertLineEnding, detectLineEnding, findMatches, indentLines, leadingSpacesToTabs, lineOfOffset, lineStartOffset,
+  markWhitespace, nextMatchIndex, outdentLines, previousMatchIndex, replaceMatches, sortLines, tabsToSpaces, transformRegion,
+  trimTrailingWhitespace, uniqueLines, type LineEnding,
+} from "./remote-editor-tools";
+import { EditorMenu, type EditorMenuEntry } from "./RemoteEditorMenu";
 import {
   parseRemoteDesktopProfile,
   remoteDesktopCanResize,
@@ -40,12 +47,23 @@ import { cachedTheme, terminalAppearanceFromPrefs, terminalFonts, terminalPalett
 import { boundedRemoteDesktopSize, enqueueRemoteDesktopPointer, mapRemoteDesktopPoint, remoteDesktopKeyCode, remoteDesktopKeyState, remoteDesktopPointerPoint, remoteDesktopSizeChanged, type RemoteDesktopPointerQueueItem, type RemoteDesktopPoint, type RemoteDesktopSize } from "./remote-desktop-input";
 import { isRemoteMonitorRefreshInterval, REMOTE_MONITOR_REFRESH_INTERVALS } from "./remote-monitor";
 import { remoteChildPath, remoteParentPath } from "./remote-path";
+import { fileBadge, opensAsText, runsCodeWhenOpened } from "./file-types";
+import { TerminalContextMenu } from "./TerminalContextMenu";
+import { highlightLine, isSyntaxMode, type SyntaxMode } from "./terminal-syntax";
+import { ExportSessionsDialog, type ExportChoice } from "./ExportSessionsDialog";
+import { stripUsernames } from "./export-options";
+import { ConnectFailureDialog, ErrorDialog } from "./ConnectFailureDialog";
+import { CredentialPromptDialog, type CredentialAnswer, type CredentialAskSpec } from "./CredentialPromptDialog";
+import { classifyConnectFailure, expectedFingerprintFor, isUserCancellation, keyMismatchesTrustedHop, type ConnectFailureInfo } from "./connect-failure";
+import { FolderEditModal, FolderGlyph, type FolderEditResult } from "./FolderEditModal";
+import { parseFolderStyles, renameKeys, renameList, renamedPath, type FolderStyles } from "./folder-style";
 import { quoteRemotePromptPath } from "./remote-prompt";
 import { dropHitsPanel, MAX_DROPPED_UPLOADS, normalizeDroppedUploadPaths } from "./transfer-input";
 import desktopPackage from "../package.json";
 import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inFolder, normalizeFolder, pushClosed, readUiPref, resolveGroupName, runBounded, sshSessionIdsByFolder, writeUiPref, groupHue, parsePinnedGroups, parseRestoredTabs, SFTP_DOCK_DEFAULT, SFTP_DOCK_MAX, SFTP_DOCK_MIN, parseSessionAccents, sessionAccentOptions, type SessionAccent, preapproveStartup, startupPreapproved } from "./workspace-layout";
 import { MobaXtermImportDialog } from "./MobaXtermImportDialog";
 import { Modal } from "./Modal";
+import { ToolsModal, type ToolTab } from "./ToolsModal";
 import {
   preserveRemoteDesktopError,
   REMOTE_DESKTOP_FALLBACK_ERROR,
@@ -87,6 +105,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   FolderUp,
   Gauge,
   History,
@@ -100,6 +119,8 @@ import {
   Network,
   PanelBottom,
   PanelLeftClose,
+  PanelLeftOpen,
+  Pin,
   PanelRight,
   Pencil,
   Plus,
@@ -118,9 +139,16 @@ import {
   Terminal as TerminalIcon,
   Trash2,
   Upload,
+  ArrowUp,
   X,
   type LucideIcon,
 } from "lucide-react";
+import { ArrowLeftToLine, SquarePen, TextCursorInput } from "lucide-react";
+import { normalizeWebUrl, type WebBookmark } from "./web-bookmarks";
+import { addWebBookmark, useWebBookmarks } from "./use-web-bookmarks";
+import { WebTabPane } from "./WebTabPane";
+import { WebSessionDialog } from "./WebSessionDialog";
+import { DETACH_STORAGE_PREFIX, detachKey, type DetachedInfo } from "./detached-info";
 
 type View = "terminal" | "files" | "tunnels" | "monitor" | "diagnostics" | "transfers" | "audit";
 
@@ -327,6 +355,8 @@ type WorkspaceTerminal = {
   profileId?: string;
   // Set when the user renamed the tab, so shell titles stop overwriting it.
   pinnedLabel?: boolean;
+  // Set for a browser tab: the page is shown inside the workspace instead of a terminal.
+  webUrl?: string;
 };
 
 type ReopenSpec = { kind: "ssh"; request: SshConnectRequest; label: string; origin?: TerminalOrigin } | { kind: "local"; target: LocalTerminalTarget; label: string; savedId?: string };
@@ -626,6 +656,14 @@ type RemoteMonitorSnapshot = {
   memoryTotalBytes?: number | null;
   memoryAvailableBytes?: number | null;
   rootDiskUsedPercent?: number | null;
+  rootDiskTotalBytes?: number | null;
+  rootDiskUsedBytes?: number | null;
+  cpuUsedPercent?: number | null;
+  networkRxBytesPerSecond?: number | null;
+  networkTxBytesPerSecond?: number | null;
+  currentUser?: string | null;
+  sessionCount?: number | null;
+  disks?: { mount: string; usedPercent: number; totalBytes: number; usedBytes: number }[];
   processCount?: number | null;
   supportedMetrics: string[];
 };
@@ -905,12 +943,56 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
     };
     host.addEventListener("paste", onPaste, true);
     const onContextMenu = (event: MouseEvent) => {
-      if (!IS_TAURI || !rightClickPasteRef.current) return;
+      if (!IS_TAURI || !rightClickPasteRef.current || event.ctrlKey || event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        window.dispatchEvent(new CustomEvent("mobarust-terminal-menu", { detail: { id: workspaceId, x: event.clientX, y: event.clientY } }));
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       void onTerminalPaste(workspaceId, terminalIdRef.current, readClipboardText, confirmMultilinePasteRef.current);
     };
     host.addEventListener("contextmenu", onContextMenu, true);
+    let syntaxMode: SyntaxMode = isSyntaxMode(readUiPref("terminalSyntax")) ? readUiPref("terminalSyntax") as SyntaxMode : "default";
+    const syntaxLines = new Map<number, { text: string; marks: { dispose(): void }[] }>();
+    let syntaxTimer: number | undefined;
+    const clearSyntax = () => { syntaxLines.forEach((entry) => entry.marks.forEach((mark) => mark.dispose())); syntaxLines.clear(); };
+    const paintSyntax = () => {
+      if (disposed) return;
+      const buffer = terminal.buffer.active;
+      if (syntaxMode === "default" || buffer.type !== "normal") { clearSyntax(); return; }
+      for (let row = 0; row < terminal.rows; row += 1) {
+        const absolute = buffer.viewportY + row;
+        const text = buffer.getLine(absolute)?.translateToString(true) ?? "";
+        const previous = syntaxLines.get(absolute);
+        if (previous?.text === text) continue;
+        previous?.marks.forEach((mark) => mark.dispose());
+        const marks: { dispose(): void }[] = [];
+        const marker = text.trim() ? terminal.registerMarker(absolute - (buffer.baseY + buffer.cursorY)) : undefined;
+        if (marker) {
+          marks.push(marker);
+          for (const span of highlightLine(text, syntaxMode)) {
+            const decoration = terminal.registerDecoration({ marker, x: span.start, width: span.end - span.start, foregroundColor: span.color });
+            if (decoration) marks.push(decoration);
+          }
+        }
+        syntaxLines.set(absolute, { text, marks });
+      }
+      if (syntaxLines.size > 4000) [...syntaxLines.keys()].slice(0, 2000).forEach((key) => { syntaxLines.get(key)?.marks.forEach((mark) => mark.dispose()); syntaxLines.delete(key); });
+    };
+    const scheduleSyntax = () => { if (syntaxTimer === undefined) syntaxTimer = window.setTimeout(() => { syntaxTimer = undefined; paintSyntax(); }, 90); };
+    const syntaxWrite = terminal.onWriteParsed(scheduleSyntax);
+    const syntaxScroll = terminal.onScroll(scheduleSyntax);
+    const onSyntaxChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ id: string; mode: SyntaxMode }>).detail;
+      if (detail.id !== workspaceId) return;
+      syntaxMode = detail.mode;
+      clearSyntax();
+      scheduleSyntax();
+    };
+    window.addEventListener("mobarust-terminal-syntax", onSyntaxChange);
+    scheduleSyntax();
 
     const boot = async () => {
       onStatusChange(workspaceId, "starting");
@@ -1041,6 +1123,11 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
       terminalLinks.dispose();
       host.removeEventListener("paste", onPaste, true);
       host.removeEventListener("contextmenu", onContextMenu, true);
+      window.removeEventListener("mobarust-terminal-syntax", onSyntaxChange);
+      syntaxWrite.dispose();
+      syntaxScroll.dispose();
+      if (syntaxTimer !== undefined) window.clearTimeout(syntaxTimer);
+      clearSyntax();
       resizeObserver.disconnect();
       fitTerminalRef.current = null;
       window.cancelAnimationFrame(initialFitFrame);
@@ -1491,6 +1578,8 @@ function App() {
   const [search, setSearch] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
+  const [quickConnectHost, setQuickConnectHost] = useState("");
+  const [toolsTab, setToolsTab] = useState<ToolTab | null>(null);
   const [wslTerminalOpen, setWslTerminalOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1539,6 +1628,16 @@ function App() {
   const zoomPersistTimerRef = useRef<number | null>(null);
   const [portableVaultStatus, setPortableVaultStatus] = useState<PortableVaultStatus | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [connectFailures, setConnectFailures] = useState<ConnectFailureInfo[]>([]);
+  const connectFailureCounterRef = useRef(0);
+  const [credentialAsk, setCredentialAsk] = useState<{ spec: CredentialAskSpec; resolve: (answer: CredentialAnswer | null) => void } | null>(null);
+  const askCredentials = useCallback((spec: CredentialAskSpec) => new Promise<CredentialAnswer | null>((resolve) => {
+    setCredentialAsk((previous) => {
+      previous?.resolve(null);
+      return { spec, resolve };
+    });
+  }), []);
+  const failedAttemptsRef = useRef(new Map<string, { request: SshConnectRequest; label?: string; origin?: TerminalOrigin }>());
   const [sessionListError, setSessionListError] = useState<SessionListProblem | null>(null);
   const [sessionNotice, setSessionNotice] = useState<SessionNotice | null>(null);
   const [closing, setClosing] = useState(false);
@@ -1549,7 +1648,42 @@ function App() {
   const [railOpen, setRailOpen] = useState(() => readUiPref("railOpen") === "1");
   const [focusMode, setFocusMode] = useState(false);
   const [closedTabs, setClosedTabs] = useState<ReopenSpec[]>([]);
+  const [tabColors, setTabColors] = useState<Record<string, string>>({});
+  const [pinnedTabs, setPinnedTabs] = useState<string[]>([]);
+  const pinnedTabsRef = useRef<string[]>([]);
+  pinnedTabsRef.current = pinnedTabs;
+  type TreeMenu = { kind: "folder"; path: string; x: number; y: number } | { kind: "session"; id: string; x: number; y: number } | { kind: "root"; x: number; y: number };
+  const [treeMenu, setTreeMenu] = useState<TreeMenu | null>(null);
   const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number; inTerminal?: boolean } | null>(null);
+  const [quickConnectBrowser, setQuickConnectBrowser] = useState(false);
+  const { bookmarks: webBookmarks, save: saveWebBookmarks } = useWebBookmarks();
+  const [editingWeb, setEditingWeb] = useState<WebBookmark | null>(null);
+  const [detachedTabs, setDetachedTabs] = useState<string[]>([]);
+  const [tabDrop, setTabDrop] = useState<{ id: string; after: boolean } | null>(null);
+  const suppressTabClickRef = useRef(false);
+  const [terminalMenu, setTerminalMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [terminalSyntax, setTerminalSyntax] = useState<SyntaxMode>(() => { const saved = readUiPref("terminalSyntax"); return isSyntaxMode(saved) ? saved : "default"; });
+  useEffect(() => {
+    const open = (event: Event) => setTerminalMenu((event as CustomEvent<{ id: string; x: number; y: number }>).detail);
+    const close = (event: Event) => { if (!(event.target instanceof Element && event.target.closest(".terminal-context-menu"))) setTerminalMenu(null); };
+    const dismiss = () => setTerminalMenu(null);
+    window.addEventListener("mobarust-terminal-menu", open);
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", dismiss);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      window.removeEventListener("mobarust-terminal-menu", open);
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", dismiss);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, []);
+  const chooseTerminalSyntax = useCallback((id: string, mode: SyntaxMode) => {
+    setTerminalSyntax(mode);
+    writeUiPref("terminalSyntax", mode);
+    terminalInstancesRef.current.forEach((_instance, terminalId) => window.dispatchEvent(new CustomEvent("mobarust-terminal-syntax", { detail: { id: terminalId, mode } })));
+    setSessionNotice(`Syntax highlighting: ${mode === "default" ? "off" : mode}.${id ? "" : ""}`);
+  }, []);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set(parsePinnedGroups(readUiPref("collapsedFolders"), 1000)));
   useEffect(() => {
     if (typeof sessionNotice !== "string") return;
@@ -1563,6 +1697,9 @@ function App() {
     writeUiPref("pinnedGroups", JSON.stringify(next));
     return next;
   }), []);
+  const [folderStyles, setFolderStyles] = useState<FolderStyles>(() => parseFolderStyles(readUiPref("folderStyles")));
+  const [editingFolder, setEditingFolder] = useState<string | null>(null);
+  useEffect(() => writeUiPref("folderStyles", JSON.stringify(folderStyles)), [folderStyles]);
   const [groupRun, setGroupRun] = useState<GroupRun | null>(null);
   const groupCancelRef = useRef(false);
   const [mobaXtermImportOpen, setMobaXtermImportOpen] = useState(false);
@@ -1596,7 +1733,11 @@ function App() {
   const [remoteEntries, setRemoteEntries] = useState<RemoteEntry[]>([]);
   const [remoteListingSessionId, setRemoteListingSessionId] = useState<string | null>(null);
   const [remoteDirectoryError, setRemoteDirectoryError] = useState<string | null>(null);
-  const [editingRemoteFile, setEditingRemoteFile] = useState<{ sessionId: string; document: RemoteTextDocument; stillConnected: () => boolean } | null>(null);
+  const [editorDocs, setEditorDocs] = useState<RemoteEditorDoc[]>([]);
+  const [activeEditorId, setActiveEditorId] = useState<string | null>(null);
+  const editorDocsRef = useRef<RemoteEditorDoc[]>([]);
+  editorDocsRef.current = editorDocs;
+  const editorCounterRef = useRef(0);
   const [remoteEditorQuitBlocked, setRemoteEditorQuitBlocked] = useState(false);
   const [sftpStatus, setSftpStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [localDropActive, setLocalDropActive] = useState(false);
@@ -1604,6 +1745,7 @@ function App() {
   const [tunnels, setTunnels] = useState<SshTunnelEvent[]>([]);
   const [tunnelDraft, setTunnelDraft] = useState<{ kind: "local" | "remote" | "dynamic"; terminalId: string } | null>(null);
   const [remoteMonitor, setRemoteMonitor] = useState<RemoteMonitorSnapshot | null>(null);
+  const [monitorBar, setMonitorBar] = useState(() => readUiPref("monitorBar") === "1");
   const [remoteMonitorStatus, setRemoteMonitorStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [remoteMonitorError, setRemoteMonitorError] = useState<string | null>(null);
   const [remoteMonitorLive, setRemoteMonitorLive] = useState(false);
@@ -1790,6 +1932,13 @@ function App() {
     showTerminalTab(terminal.id);
   }, [showTerminalTab]);
 
+  const openWebTab = useCallback((url: string, title: string) => {
+    const terminal = createWorkspaceTerminal({ label: title, webUrl: url, remoteProtocol: null });
+    setTerminalTabs((current) => [...current, { ...terminal, status: "connected" }]);
+    setConnectionError(null);
+    showTerminalTab(terminal.id);
+  }, [showTerminalTab]);
+
   const startExplicitShell = useCallback((shell: LocalShellChoice) => {
     const isWindowsShell = shell === "powershell" || shell === "cmd";
     const isWindows = navigator.platform.includes("Win");
@@ -1917,6 +2066,151 @@ function App() {
       return next;
     });
   }, []);
+
+  const detachTab = useCallback(async (workspaceId: string, at?: { x: number; y: number }) => {
+    const nativeId = nativeTerminalIdsRef.current.get(workspaceId);
+    const tab = terminalTabs.find((item) => item.id === workspaceId);
+    const instance = terminalInstancesRef.current.get(workspaceId);
+    if (!IS_TAURI || !nativeId || !tab || !instance) {
+      setConnectionError("Wait until this tab is connected, then move it to its own window.");
+      return;
+    }
+    const buffer = instance.terminal.buffer.active;
+    const lines: string[] = [];
+    for (let row = Math.max(0, buffer.length - 300); row < buffer.length; row += 1) lines.push(buffer.getLine(row)?.translateToString(true) ?? "");
+    while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const info: DetachedInfo = {
+      nativeId,
+      protocol: tab.remoteProtocol === "ssh" || tab.remoteProtocol === "telnet" || tab.remoteProtocol === "serial" ? tab.remoteProtocol : null,
+      title: tab.label,
+      seed: lines.join("\n"),
+      theme: terminalTheme,
+      fontFamily: terminalFont,
+      fontSize: settings.appearance.fontSize,
+    };
+    try {
+      window.localStorage.setItem(DETACH_STORAGE_PREFIX + detachKey(nativeId), JSON.stringify(info));
+      await invoke("terminal_detach", { terminalId: nativeId, title: tab.label, x: at?.x ?? null, y: at?.y ?? null });
+      setDetachedTabs((current) => (current.includes(workspaceId) ? current : [...current, workspaceId]));
+    } catch (error) {
+      setConnectionError(error instanceof Error ? error.message : typeof error === "string" ? error : "The tab could not be moved to its own window.");
+    }
+  }, [settings.appearance.fontSize, terminalFont, terminalTabs, terminalTheme]);
+
+  const reattachTab = useCallback((workspaceId: string) => {
+    const nativeId = nativeTerminalIdsRef.current.get(workspaceId);
+    if (nativeId) void invoke("terminal_reattach", { terminalId: nativeId }).catch(() => undefined);
+    setDetachedTabs((current) => current.filter((id) => id !== workspaceId));
+  }, []);
+
+  useEffect(() => {
+    if (!IS_TAURI) return;
+    let stop: UnlistenFn | null = null;
+    let disposed = false;
+    void listen<string>("tab://reattached", (event) => {
+      const entry = [...nativeTerminalIdsRef.current.entries()].find(([, nativeId]) => detachKey(nativeId) === event.payload);
+      if (entry) setDetachedTabs((current) => current.filter((id) => id !== entry[0]));
+      window.localStorage.removeItem(DETACH_STORAGE_PREFIX + event.payload);
+    }).then((unlisten) => { if (disposed) unlisten(); else stop = unlisten; });
+    return () => { disposed = true; stop?.(); };
+  }, []);
+
+  const moveTerminalTo = useCallback((id: string, targetId: string, after: boolean) => {
+    setTerminalTabs((tabs) => {
+      const moving = tabs.find((terminal) => terminal.id === id);
+      const rest = tabs.filter((terminal) => terminal.id !== id);
+      const target = rest.findIndex((terminal) => terminal.id === targetId);
+      if (!moving || target < 0) return tabs;
+      return [...rest.slice(0, after ? target + 1 : target), moving, ...rest.slice(after ? target + 1 : target)];
+    });
+  }, []);
+
+  const TEAR_OFF_DISTANCE = 90;
+  const REORDER_SLACK = 14;
+  const startTabDrag = useCallback((event: ReactPointerEvent, id: string) => {
+    if (event.button !== 0 || (event.target instanceof Element && event.target.closest(".terminal-tab-close"))) return;
+    const startX = event.clientX;
+    const source = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    let ghost: HTMLElement | null = null;
+    let active = false;
+    let drop: { id: string; after: boolean } | null = null;
+    let tearOff = false;
+    const isTearOff = (point: { clientX: number; clientY: number }) => {
+      const bar = source?.parentElement?.getBoundingClientRect();
+      const outside = point.clientX < 0 || point.clientY < 0 || point.clientX > window.innerWidth || point.clientY > window.innerHeight;
+      return outside || (bar != null && Math.abs(point.clientY - (bar.top + bar.height / 2)) > TEAR_OFF_DISTANCE);
+    };
+    const inStrip = (point: { clientY: number }) => {
+      const bar = source?.parentElement?.getBoundingClientRect();
+      return bar != null && point.clientY >= bar.top - REORDER_SLACK && point.clientY <= bar.bottom + REORDER_SLACK;
+    };
+    const onMove = (move: PointerEvent) => {
+      if (!active && Math.abs(move.clientX - startX) < 6) return;
+      if (!active) {
+        active = true;
+        document.body.classList.add("tab-dragging");
+        // Capture only once a real drag starts (so plain clicks still reach the tab's own button),
+        // and keep receiving moves after the pointer leaves the window for another monitor.
+        try { source?.setPointerCapture(event.pointerId); } catch { /* capture is optional */ }
+        if (source) {
+          const rect = source.getBoundingClientRect();
+          ghost = source.cloneNode(true) as HTMLElement;
+          ghost.classList.add("tab-drag-ghost");
+          ghost.removeAttribute("data-tab-id");
+          ghost.style.width = `${rect.width}px`;
+          ghost.style.height = `${rect.height}px`;
+          document.body.appendChild(ghost);
+          source.classList.add("tab-drag-source");
+        }
+      }
+      if (ghost && source) {
+        const bar = source.parentElement?.getBoundingClientRect();
+        const rect = source.getBoundingClientRect();
+        const half = ghost.offsetWidth / 2;
+        const minLeft = (bar?.left ?? 0);
+        const maxLeft = (bar?.right ?? window.innerWidth) - ghost.offsetWidth;
+        const tearing = IS_TAURI && isTearOff(move);
+        // In the strip the ghost slides along the line only; once pulled away it follows the pointer freely.
+        const freeLeft = Math.min(window.innerWidth - ghost.offsetWidth, Math.max(0, move.clientX - half));
+        const freeTop = Math.min(window.innerHeight - rect.height, Math.max(0, move.clientY - rect.height / 2));
+        ghost.style.left = `${tearing ? freeLeft : Math.min(maxLeft, Math.max(minLeft, move.clientX - half))}px`;
+        ghost.style.top = `${tearing ? freeTop : rect.top}px`;
+        // Dragging near an edge can make the browser scroll the page; keep it pinned.
+        const scroller = document.scrollingElement;
+        if (scroller && (scroller.scrollLeft !== 0 || scroller.scrollTop !== 0)) scroller.scrollTo(0, 0);
+      }
+      // Pick the slot from the pointer's horizontal position alone, so the first and last
+      // slots are reachable from anywhere past the ends of the strip.
+      tearOff = IS_TAURI && isTearOff(move);
+      ghost?.classList.toggle("tearing", tearOff);
+      // Pulling up or down never reorders: only a pointer inside the strip picks a slot.
+      if (tearOff || !inStrip(move)) { drop = null; setTabDrop(null); return; }
+      const others = [...(source?.parentElement?.querySelectorAll<HTMLElement>(".terminal-tab[data-tab-id]") ?? [])].filter((tab) => tab.dataset.tabId !== id);
+      if (others.length === 0) { drop = null; setTabDrop(null); return; }
+      const before = others.find((tab) => { const box = tab.getBoundingClientRect(); return move.clientX < box.left + box.width / 2; });
+      const target = before ?? others[others.length - 1];
+      drop = { id: target.dataset.tabId ?? "", after: !before };
+      setTabDrop(drop);
+    };
+    const finish = (up?: Event) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      document.body.classList.remove("tab-dragging");
+      ghost?.remove();
+      source?.classList.remove("tab-drag-source");
+      if (active) {
+        suppressTabClickRef.current = true;
+        window.setTimeout(() => { suppressTabClickRef.current = false; }, 0);
+        if (tearOff && up instanceof PointerEvent && up.type === "pointerup") void detachTab(id, { x: up.screenX, y: up.screenY });
+        else if (drop) moveTerminalTo(id, drop.id, drop.after);
+      }
+      setTabDrop(null);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }, [detachTab, moveTerminalTo]);
 
   const handleTerminalBell = useCallback((workspaceId: string) => {
     const now = Date.now();
@@ -2226,6 +2520,10 @@ function App() {
     const tabs = terminalTabsRef.current;
     const closingIndex = tabs.findIndex((terminal) => terminal.id === workspaceId);
     if (closingIndex < 0) return;
+    if (pinnedTabsRef.current.includes(workspaceId)) {
+      setSessionNotice("This tab is pinned. Unpin it from the tab menu before closing it.");
+      return;
+    }
     rememberClosed(tabs[closingIndex]);
     nativeTerminalIdsRef.current.delete(workspaceId);
     terminalAuditStateRef.current.delete(workspaceId);
@@ -2245,6 +2543,79 @@ function App() {
     window.requestAnimationFrame(() => requestTerminalFocus(nextId));
   }, [activeTerminalId, rememberClosed, requestTerminalFocus, stopBroadcast, terminalLayout]);
   closeTerminalRef.current = closeTerminal;
+
+  const closeAllTerminals = useCallback(() => {
+    const kept = terminalTabsRef.current.filter((terminal) => pinnedTabsRef.current.includes(terminal.id));
+    for (const terminal of terminalTabsRef.current) {
+      if (kept.includes(terminal)) continue;
+      rememberClosed(terminal);
+      nativeTerminalIdsRef.current.delete(terminal.id);
+      terminalAuditStateRef.current.delete(terminal.id);
+      terminalGenerationsRef.current.delete(terminal.id);
+      terminalConnectedAtRef.current.delete(terminal.id);
+    }
+    const keptIds = kept.map((terminal) => terminal.id);
+    setBroadcastTargetIds((current) => current.filter((id) => keptIds.includes(id)));
+    if (broadcastTargetsRef.current?.some((id) => !keptIds.includes(id))) stopBroadcast();
+    terminalTabsRef.current = kept;
+    setTerminalTabs(kept);
+    const nextId = kept[0]?.id ?? "";
+    setActiveTerminalId(nextId);
+    setTerminalLayout({ kind: "pane", terminalId: nextId });
+  }, [rememberClosed, stopBroadcast]);
+
+  const togglePinTab = useCallback((id: string) => {
+    const pinned = pinnedTabsRef.current.includes(id);
+    const next = pinned ? pinnedTabsRef.current.filter((item) => item !== id) : [...pinnedTabsRef.current, id];
+    pinnedTabsRef.current = next;
+    setPinnedTabs(next);
+    if (pinned) return;
+    const tabs = terminalTabsRef.current;
+    const reordered = [...tabs.filter((tab) => next.includes(tab.id)), ...tabs.filter((tab) => !next.includes(tab.id))];
+    terminalTabsRef.current = reordered;
+    setTerminalTabs(reordered);
+  }, []);
+
+  const toggleWindowFullscreen = useCallback(async () => {
+    try {
+      if (IS_TAURI) {
+        const current = getCurrentWindow();
+        await current.setFullscreen(!(await current.isFullscreen()));
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch (error) {
+      setConnectionError(`Fullscreen is not available here. ${String(error)}`);
+    }
+  }, []);
+
+  const printTerminalOutput = useCallback((id: string) => {
+    const terminal = terminalInstancesRef.current.get(id)?.terminal;
+    const text = terminal ? terminalBufferText(terminal.buffer.active) : "";
+    if (!text) {
+      setSessionNotice("This terminal has no text to print.");
+      return;
+    }
+    const frame = document.createElement("iframe");
+    frame.setAttribute("aria-hidden", "true");
+    frame.style.cssText = "position:fixed;width:0;height:0;border:0;";
+    document.body.appendChild(frame);
+    const doc = frame.contentDocument;
+    const view = frame.contentWindow;
+    if (!doc || !view) {
+      frame.remove();
+      return;
+    }
+    const pre = doc.createElement("pre");
+    pre.textContent = text;
+    pre.style.cssText = "font:11px Consolas,monospace;white-space:pre-wrap;word-break:break-all;margin:0;";
+    doc.body.appendChild(pre);
+    view.addEventListener("afterprint", () => frame.remove());
+    view.focus();
+    view.print();
+  }, []);
 
   const cycleTerminal = useCallback((direction: 1 | -1) => {
     if (terminalTabs.length < 2) return;
@@ -2696,6 +3067,21 @@ function App() {
 
   // Resolves to null on success, or a failure used by direct and group opening.
   // shareFrom: native terminal id of an open SSH tab whose authenticated connection carries the new shell.
+  // Like MobaXterm: after a typed password worked, offer to remember it. The
+  // secret goes to the native vault; the session file only keeps a reference.
+  const offerRememberPassword = useCallback(async (savedId: string, secret: string, who: string) => {
+    if (!await confirmAction(`Remember the password for ${who}?\nIt is stored in the native vault, never in the session file.`, "Remember password?", "Remember", true)) return;
+    const credentialId = `session-${savedId}`;
+    try {
+      await invoke("vault_put", { payload: { credentialId, secret } });
+      await invoke("session_use_saved_password", { id: savedId, credentialRef: credentialId });
+      refreshSavedSessions();
+      setSessionNotice(`Password for ${who} saved. It will be used automatically next time.`);
+    } catch (error) {
+      setConnectionError(`The password could not be remembered: ${String(error)}`);
+    }
+  }, [refreshSavedSessions]);
+
   const connectSsh = useCallback(async (request: SshConnectRequest, offerSave = true, label?: string, origin?: TerminalOrigin, shareFrom?: string): Promise<SshConnectFailure | null> => {
     setConnectionError(null);
     setSessionNotice(null);
@@ -2714,7 +3100,8 @@ function App() {
       const authEvents = new Channel<SshAuthEvent>();
       // Installed before IPC; this channel also owns this session's reconnect
       // prompts. A closed request cannot deliver answers to another attempt.
-      authEvents.onmessage = createSshAuthHandler(setConnectionError);
+      let typedSecret: string | null = null;
+      authEvents.onmessage = createSshAuthHandler(setConnectionError, (secret) => { typedSecret = secret; });
       const connectRequest = {
         ...request,
         reconnectAttempts: sshSettings.reconnectEnabled ? sshSettings.reconnectAttempts : 0,
@@ -2737,6 +3124,12 @@ function App() {
       setTerminalTabs((current) => [...current, terminal]);
       showTerminalTab(terminal.id);
       setQuickConnectOpen(false);
+      if (typedSecret && origin?.savedId && request.auth.method === "keyboardInteractivePrompt") {
+        const secret: string = typedSecret;
+        typedSecret = null;
+        await offerRememberPassword(origin.savedId, secret, `${request.username}@${response.host}`);
+        requestTerminalFocus(terminal.id);
+      }
       if (offerSave) {
         const suggestedName = `${request.username}@${response.host}`;
         const name = await promptText("Save this SSH session as", suggestedName);
@@ -2757,9 +3150,32 @@ function App() {
         ? error as SshConnectFailure
         : { message: String(error) };
       setConnectionError(failure.message);
+      const kind = classifyConnectFailure(failure.message);
+      const key = failure.observedHostKey;
+      // A first-seen key is reviewed by the caller; only report a key that contradicts saved trust.
+      const reviewFollows = kind === "hostKey" && key && !keyMismatchesTrustedHop(request, key);
+      if (!isUserCancellation(failure.message) && !reviewFollows) {
+        connectFailureCounterRef.current += 1;
+        const failedAttempts = failedAttemptsRef.current;
+        const reopenFor = structuredClone(request);
+        const info: ConnectFailureInfo = {
+          id: `failure-${connectFailureCounterRef.current}`,
+          kind,
+          host: request.host,
+          port: request.port,
+          username: request.username,
+          profile: label,
+          savedId: origin?.savedId,
+          message: failure.message,
+          observedFingerprint: key?.fingerprint,
+          expectedFingerprint: key ? expectedFingerprintFor(request, key) : undefined,
+        };
+        failedAttempts.set(info.id, { request: reopenFor, label, origin });
+        setConnectFailures((current) => [...current, info]);
+      }
       return failure;
     }
-  }, [recordAudit, refreshSavedSessions, requestTerminalFocus, showTerminalTab]);
+  }, [offerRememberPassword, recordAudit, refreshSavedSessions, requestTerminalFocus, showTerminalTab]);
 
   // Every hop may present a new key, so review them one at a time.
   const connectNewSsh = useCallback(async (request: SshConnectRequest) => {
@@ -2909,14 +3325,18 @@ function App() {
     }
   }, [refreshSavedSessions]);
 
-  const exportSessions = useCallback(async () => {
-    if (!IS_TAURI) return;
-    if (!await confirmAction("Export session metadata? The file contains no passwords or private keys, but may include credential references, key paths, and known_hosts paths. Continue only if this destination is trusted.")) return;
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportSessions = useCallback(() => { if (IS_TAURI) setExportOpen(true); }, []);
+  const runExport = useCallback(async (choice: ExportChoice) => {
+    setExportOpen(false);
     try {
-      const json = await invoke<string>("session_export");
-      if (navigator.clipboard?.writeText) {
+      const raw = await invoke<string>("session_export");
+      const json = choice.usernames ? raw : stripUsernames(raw);
+      if (choice.destination === "file") {
+        if (await invoke<boolean>("local_export_text", { suggestedName: "mobarust-sessions.json", text: json })) setSessionNotice("Sessions exported to a file. It contains no passwords or private keys.");
+      } else if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(json);
-        setSessionNotice("Secret-free session definitions copied to the clipboard; credential material is not included.");
+        setSessionNotice("Session definitions copied to the clipboard; credential material is not included.");
       } else {
         await promptText("Copy this secret-free MobaRust session export", json, { multiline: true, readOnly: true });
       }
@@ -3022,6 +3442,41 @@ function App() {
     setConnectionError(null);
   }, [closeBatchEditor, refreshSavedSessions]);
 
+  const applyFolderEdit = useCallback(async (path: string, result: FolderEditResult) => {
+    const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    const target = parent ? `${parent}/${result.name}` : result.name;
+    const renaming = target !== path;
+    if (renaming) {
+      const byFolder = new Map<string, string[]>();
+      for (const session of savedSessions) {
+        const folder = normalizeFolder(session.folder, "");
+        if (!folder || renamedPath(folder, path, target) === null) continue;
+        byFolder.set(folder, [...(byFolder.get(folder) ?? []), session.id]);
+      }
+      if (IS_TAURI) {
+        for (const [folder, ids] of byFolder) {
+          const next = renamedPath(folder, path, target) ?? folder;
+          await invoke<number>("session_edit_many", { edit: { ids, folder: next } satisfies SessionBatchEdit });
+        }
+      }
+      setCollapsedFolders((current) => new Set(renameList([...current], path, target)));
+      setPinnedGroups((current) => {
+        const next = renameList(current, path, target);
+        writeUiPref("pinnedGroups", JSON.stringify(next));
+        return next;
+      });
+    }
+    setFolderStyles((current) => {
+      const moved = renaming ? renameKeys(current, path, target) : { ...current };
+      if (result.style.color || result.style.icon || result.style.image) moved[target] = result.style;
+      else delete moved[target];
+      return moved;
+    });
+    refreshSavedSessions();
+    setEditingFolder(null);
+    setSessionNotice(renaming ? `Renamed folder to ${target}.` : `Updated folder ${target}.`);
+  }, [refreshSavedSessions, savedSessions]);
+
   const deleteSavedSession = useCallback(async (session: SavedSession) => {
     if (!IS_TAURI || !await confirmAction(`Delete saved session “${session.name}”?`)) return;
     try {
@@ -3034,6 +3489,37 @@ function App() {
       setConnectionError(`Session deletion failed: ${String(error)}`);
     }
   }, [editingSession?.id, refreshSavedSessions, updateSessionAccent]);
+
+  const deleteSessionsBatch = useCallback(async (targets: SavedSession[], question: string, doneMessage: string) => {
+    if (!IS_TAURI || targets.length === 0) return;
+    if (!await confirmAction(question, "Delete saved sessions?", "Delete")) return;
+    const failures: string[] = [];
+    for (const session of targets) {
+      try {
+        await invoke<boolean>("session_delete", { sessionId: session.id });
+        updateSessionAccent(session.id, "default");
+      } catch (error) {
+        failures.push(`${session.name}: ${String(error)}`);
+      }
+    }
+    if (targets.some((session) => session.id === editingSession?.id)) setEditingSession(null);
+    refreshSavedSessions();
+    if (failures.length > 0) setConnectionError(`${failures.length} session${failures.length === 1 ? "" : "s"} could not be deleted. ${failures[0]}`);
+    else setSessionNotice(doneMessage);
+  }, [editingSession?.id, refreshSavedSessions, updateSessionAccent]);
+
+  const deleteFolder = useCallback(async (path: string) => {
+    const targets = savedSessions.filter((session) => inFolder(normalizeFolder(session.folder, ""), path));
+    if (targets.length === 0) {
+      setFolderStyles((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !inFolder(key, path))));
+      setSessionNotice(`Removed empty folder ${path}.`);
+      return;
+    }
+    await deleteSessionsBatch(targets, `Delete folder “${path}” and the ${targets.length} saved session${targets.length === 1 ? "" : "s"} in it? This cannot be undone.`, `Deleted folder ${path} (${targets.length} session${targets.length === 1 ? "" : "s"}).`);
+    setFolderStyles((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !inFolder(key, path))));
+  }, [deleteSessionsBatch, savedSessions]);
+
+  const clearSavedSessions = useCallback(() => deleteSessionsBatch(savedSessions, `Delete all ${savedSessions.length} saved sessions? Export them first if you may need them again. This cannot be undone.`, "Cleared all saved sessions."), [deleteSessionsBatch, savedSessions]);
 
   const reviewSavedHostKeys = useCallback(async (reviews: Array<{ key: SshHostKeyInspection; sessions: SavedSession[] }>) => {
     const question = hostKeyQuestion(reviews.map(({ key, sessions }) => ({ ...key, sessions: sessions.map((session) => session.name) })));
@@ -3097,16 +3583,34 @@ function App() {
         return;
       }
       const protocol = session.protocol.toLowerCase() as DesktopProtocol;
-      const credentialId = session.auth.kind === "password" ? session.auth.credentialRef : undefined;
+      let credentialId = session.auth.kind === "password" ? session.auth.credentialRef : undefined;
+      let username = session.username ?? "";
       if (protocol === "rdp" && (!session.username?.trim() || !credentialId?.trim())) {
-        setConnectionError("Edit this RDP profile to set its username and select a vault credential, then reconnect.");
-        return;
+        const missing = !session.username?.trim() && !credentialId?.trim() ? "username and password" : !session.username?.trim() ? "username" : "password";
+        const answer = await askCredentials({ protocol: "RDP", target: `${session.hostname}:${session.port}`, profile: session.name, username: session.username ?? "", askPassword: !credentialId?.trim(), reason: `This session has no saved ${missing}. Enter ${missing === "username" ? "it" : "them"} to connect.` });
+        if (!answer) return;
+        try {
+          if (answer.remember && answer.username !== session.username) {
+            await invoke<number>("session_edit_many", { edit: { ids: [session.id], username: answer.username } satisfies SessionBatchEdit });
+          }
+          if (answer.password) {
+            const ref = `session-${session.id}`;
+            await invoke("vault_put", { payload: { credentialId: ref, secret: answer.password } });
+            await invoke("session_use_saved_password", { id: session.id, credentialRef: ref });
+            credentialId = ref;
+          }
+          refreshSavedSessions();
+        } catch (error) {
+          setConnectionError(`The sign-in details could not be saved: ${String(error)}`);
+          return;
+        }
+        username = answer.username;
       }
       return connectRemoteDesktop({
         protocol,
         host: session.hostname,
         port: session.port,
-        username: session.username ?? "",
+        username,
         domain: profile.domain ?? undefined,
         gatewayEndpoint: profile.gateway?.endpoint ?? undefined,
         gatewayUsername: profile.gateway?.username ?? undefined,
@@ -3127,6 +3631,20 @@ function App() {
     let current = session;
     for (;;) {
       const request = requestFromSavedSession(current, catalog);
+      if (!request && !current.username?.trim()) {
+        const answer = await askCredentials({ protocol: "SSH", target: `${current.hostname}:${current.port}`, profile: current.name, username: "", askPassword: false, reason: "This session has no username saved yet. Enter the one to sign in with." });
+        if (!answer) return { message: "Connection cancelled: no username was entered." };
+        if (answer.remember) {
+          try {
+            await invoke<number>("session_edit_many", { edit: { ids: [current.id], username: answer.username } satisfies SessionBatchEdit });
+            refreshSavedSessions();
+          } catch (error) {
+            setConnectionError(`The username could not be saved: ${String(error)}`);
+          }
+        }
+        current = { ...current, username: answer.username };
+        continue;
+      }
       if (!request) {
         const message = current.username?.trim() ? "This SSH profile has incomplete authentication or an unresolved, cyclic, or oversized jump chain (maximum 8 hosts)." : "This SSH profile has no username; edit it before connecting.";
         setConnectionError(message);
@@ -3148,7 +3666,7 @@ function App() {
       if (!saved) return result;
       current = saved;
     }
-  }, [connectRemoteDesktop, connectSerial, connectSsh, connectTelnet, openSavedLocalSession, recordAudit, reviewSavedHostKeys, savedSessions, touchSavedSession]);
+  }, [connectRemoteDesktop, connectSerial, askCredentials, connectSsh, connectTelnet, openSavedLocalSession, recordAudit, refreshSavedSessions, reviewSavedHostKeys, savedSessions, touchSavedSession]);
 
   const reopenSpec = useCallback((spec: ReopenSpec) => {
     if (spec.kind === "ssh") void connectSsh(spec.request, false, spec.label, spec.origin);
@@ -3160,6 +3678,19 @@ function App() {
     if (!terminal?.remoteSessionId || terminal.reopen?.kind !== "ssh") return;
     void connectSsh(terminal.reopen.request, false, terminal.reopen.label, terminal.reopen.origin, terminal.remoteSessionId);
   }, [connectSsh]);
+
+  const duplicateTerminal = useCallback((workspaceId: string) => {
+    const terminal = terminalTabsRef.current.find((item) => item.id === workspaceId);
+    if (!terminal) return;
+    if (terminal.webUrl) { openWebTab(terminal.webUrl, terminal.label); return; }
+    if (terminal.remoteSessionId && terminal.reopen?.kind === "ssh") {
+      openSharedShell(workspaceId);
+      return;
+    }
+    const spec = terminal.reopen ?? (!terminal.remoteProtocol ? { kind: "local" as const, target: terminal.localTarget, label: terminal.label, savedId: terminal.savedId } : null);
+    if (spec) reopenSpec(spec);
+    else setConnectionError("This tab cannot be duplicated automatically; open its saved session instead.");
+  }, [openSharedShell, openWebTab, reopenSpec]);
 
   const reopenClosedTerminal = useCallback(() => {
     const spec = closedTabs[closedTabs.length - 1];
@@ -3428,12 +3959,13 @@ function App() {
       });
       if (!isCurrentRequest()) return;
       setRemoteEntries(entries);
-      setRemotePath(path);
+      // The host resolves relative paths, so entries reveal the absolute folder.
+      setRemotePath(path.startsWith("/") || !entries.length ? path : remoteParentPath(entries[0].path));
       setSftpStatus("ready");
     } catch (error) {
       if (!isCurrentRequest()) return;
       setSftpStatus("error");
-      setRemoteDirectoryError(String(error));
+      setRemoteDirectoryError(conciseSftpError(String(error)));
     }
   }, [remoteSessionId]);
 
@@ -3490,8 +4022,29 @@ function App() {
     };
   }, []);
 
+  const openEditorDocument = useCallback(async (sessionId: string, path: string, encoding: RemoteTextDocument["encoding"], stillConnected: () => boolean, requestIsCurrent: () => boolean) => {
+    const existing = editorDocsRef.current.find((doc) => doc.sessionId === sessionId && doc.document.path === path);
+    if (existing) {
+      setActiveEditorId(existing.id);
+      return;
+    }
+    const document = await invoke<RemoteTextDocument>("ssh_open_remote_text_file", { terminalId: sessionId, path, encoding });
+    if (!requestIsCurrent() || !stillConnected()) return;
+    // Register the editor with the native quit path before exposing its input.
+    await invoke("remote_editor_set_open", { open: true });
+    if (!requestIsCurrent() || !stillConnected()) {
+      if (editorDocsRef.current.length === 0) await invoke("remote_editor_set_open", { open: false });
+      return;
+    }
+    editorCounterRef.current += 1;
+    const id = `editor-${editorCounterRef.current}`;
+    setEditorDocs((current) => [...current, { id, sessionId, document, stillConnected }]);
+    setActiveEditorId(id);
+    setConnectionError(null);
+  }, []);
+
   const openRemoteTextFile = useCallback(async (entry: RemoteEntry, encoding: RemoteTextDocument["encoding"]) => {
-    if (!remoteSessionId || !entry.isRegular || editingRemoteFile) return;
+    if (!remoteSessionId || !entry.isRegular) return;
     const sessionId = remoteSessionId;
     const stillConnected = pinRemoteFileConnection(sessionId);
     if (!stillConnected()) return;
@@ -3500,87 +4053,102 @@ function App() {
       requestId, remoteFileOpenRequestRef.current, sessionId, remoteSessionIdRef.current,
     );
     try {
-      const document = await invoke<RemoteTextDocument>("ssh_open_remote_text_file", {
-        terminalId: sessionId,
-        path: entry.path,
-        encoding,
-      });
-      if (!requestIsCurrent() || !stillConnected()) return;
-      // Register the editor with the native quit path before exposing its input.
-      await invoke("remote_editor_set_open", { open: true });
-      if (!requestIsCurrent() || !stillConnected()) {
-        await invoke("remote_editor_set_open", { open: false });
-        return;
-      }
-      setEditingRemoteFile({ sessionId, document, stillConnected });
-      setConnectionError(null);
+      await openEditorDocument(sessionId, entry.path, encoding, stillConnected, requestIsCurrent);
     } catch (error) {
       if (!requestIsCurrent()) return;
       setConnectionError(`Remote file could not be opened: ${String(error)}`);
     }
-  }, [editingRemoteFile, pinRemoteFileConnection, remoteSessionId]);
+  }, [openEditorDocument, pinRemoteFileConnection, remoteSessionId]);
 
-  const closeRemoteEditor = useCallback(async () => {
+  const openEditorPath = useCallback(async (typedPath: string) => {
+    const base = editorDocsRef.current.find((doc) => doc.id === activeEditorId);
+    const path = typedPath.trim();
+    if (!base || !path) return;
+    if (!base.stillConnected()) throw new Error("The SSH connection changed or closed. Reopen the file first.");
+    const absolute = path.startsWith("/") ? path : `${remoteParentPath(base.document.path).replace(/\/$/, "")}/${path}`;
+    await openEditorDocument(base.sessionId, absolute, base.document.encoding, base.stillConnected, () => true);
+  }, [activeEditorId, openEditorDocument]);
+
+  const closeEditorDoc = useCallback(async (id: string) => {
+    const docs = editorDocsRef.current;
+    const index = docs.findIndex((doc) => doc.id === id);
+    if (index === -1) return;
+    const remaining = docs.filter((doc) => doc.id !== id);
+    if (remaining.length === 0) {
+      await invoke("remote_editor_set_open", { open: false });
+      setRemoteEditorQuitBlocked(false);
+    }
+    setEditorDocs(remaining);
+    setActiveEditorId((current) => current === id ? (remaining[Math.min(index, remaining.length - 1)]?.id ?? null) : current);
+  }, []);
+
+  const closeAllEditors = useCallback(async () => {
     await invoke("remote_editor_set_open", { open: false });
-    setEditingRemoteFile(null);
+    setEditorDocs([]);
+    setActiveEditorId(null);
     setRemoteEditorQuitBlocked(false);
   }, []);
 
-  const reloadRemoteTextFile = useCallback(async (dirty: boolean) => {
-    if (!editingRemoteFile) throw new Error("Reopen the file before reloading.");
+  const replaceEditorDocument = useCallback((id: string, document: RemoteTextDocument) => {
+    setEditorDocs((current) => current.map((doc) => doc.id === id ? { ...doc, document } : doc));
+  }, []);
+
+  const reloadRemoteTextFile = useCallback(async (id: string, dirty: boolean) => {
+    const target = editorDocsRef.current.find((doc) => doc.id === id);
+    if (!target) throw new Error("Reopen the file before reloading.");
     const reloaded = await reloadRemoteEditorDocument({
       dirty,
       confirmDiscard: () => confirmAction("Reload this file from the server? Unsaved local changes will be discarded only if the read succeeds."),
-      stillConnected: editingRemoteFile.stillConnected,
+      stillConnected: target.stillConnected,
       read: () => invoke<RemoteTextDocument>("ssh_open_remote_text_file", {
-        terminalId: editingRemoteFile.sessionId,
-        path: editingRemoteFile.document.path,
-        encoding: editingRemoteFile.document.encoding,
+        terminalId: target.sessionId,
+        path: target.document.path,
+        encoding: target.document.encoding,
       }),
     });
     if (!reloaded) return null;
-    setEditingRemoteFile((current) => current === editingRemoteFile ? { ...current, document: reloaded } : current);
+    replaceEditorDocument(id, reloaded);
     setSessionNotice(`Reloaded ${reloaded.path}.`);
     return reloaded;
-  }, [editingRemoteFile]);
+  }, [replaceEditorDocument]);
 
-  const saveRemoteTextFile = useCallback(async (content: string, encoding: RemoteTextDocument["encoding"]) => {
-    if (!editingRemoteFile) return;
-    if (!editingRemoteFile.stillConnected()) throw new Error("The SSH connection changed or closed. Reopen the file before saving.");
-    const sessionId = editingRemoteFile.sessionId;
-    const saved = await invoke<RemoteTextDocument>("ssh_save_remote_text_file", {
-      terminalId: sessionId,
-      path: editingRemoteFile.document.path,
-      expectedRevision: editingRemoteFile.document.revision,
-      content,
-      encoding,
-    });
-    setEditingRemoteFile((current) => current === editingRemoteFile ? { ...current, document: saved } : current);
+  const afterRemoteSave = useCallback((sessionId: string, saved: RemoteTextDocument) => {
     setSessionNotice(remoteEditorSaveNotice(saved.path, saved.backupCleanupFailed));
     if (remoteSessionIdRef.current === sessionId) {
       setConnectionError(null);
       void loadRemoteDirectory(remotePath);
     }
-  }, [editingRemoteFile, loadRemoteDirectory, remotePath]);
+  }, [loadRemoteDirectory, remotePath]);
 
-  const saveRemoteTextFileAs = useCallback(async (path: string, content: string, encoding: RemoteTextDocument["encoding"], overwrite: boolean) => {
-    if (!editingRemoteFile) return;
-    if (!editingRemoteFile.stillConnected()) throw new Error("The SSH connection changed or closed. Reopen the file before saving.");
-    const sessionId = editingRemoteFile.sessionId;
+  const saveRemoteTextFile = useCallback(async (id: string, content: string, encoding: RemoteTextDocument["encoding"]) => {
+    const target = editorDocsRef.current.find((doc) => doc.id === id);
+    if (!target) return;
+    if (!target.stillConnected()) throw new Error("The SSH connection changed or closed. Reopen the file before saving.");
+    const saved = await invoke<RemoteTextDocument>("ssh_save_remote_text_file", {
+      terminalId: target.sessionId,
+      path: target.document.path,
+      expectedRevision: target.document.revision,
+      content,
+      encoding,
+    });
+    replaceEditorDocument(id, saved);
+    afterRemoteSave(target.sessionId, saved);
+  }, [afterRemoteSave, replaceEditorDocument]);
+
+  const saveRemoteTextFileAs = useCallback(async (id: string, path: string, content: string, encoding: RemoteTextDocument["encoding"], overwrite: boolean) => {
+    const target = editorDocsRef.current.find((doc) => doc.id === id);
+    if (!target) return;
+    if (!target.stillConnected()) throw new Error("The SSH connection changed or closed. Reopen the file before saving.");
     const saved = await invoke<RemoteTextDocument>("ssh_save_remote_text_file_as", {
-      terminalId: sessionId,
+      terminalId: target.sessionId,
       path,
       content,
       encoding,
       overwrite,
     });
-    setEditingRemoteFile((current) => current === editingRemoteFile ? { ...current, document: saved } : current);
-    setSessionNotice(remoteEditorSaveNotice(saved.path, saved.backupCleanupFailed));
-    if (remoteSessionIdRef.current === sessionId) {
-      setConnectionError(null);
-      void loadRemoteDirectory(remotePath);
-    }
-  }, [editingRemoteFile, loadRemoteDirectory, remotePath]);
+    replaceEditorDocument(id, saved);
+    afterRemoteSave(target.sessionId, saved);
+  }, [afterRemoteSave, replaceEditorDocument]);
 
   const startDownload = useCallback(async (entry: RemoteEntry, protocol: TransferProtocol) => {
     if (!remoteSessionId) return;
@@ -3706,6 +4274,35 @@ function App() {
       unlistenDragDrop?.();
     };
   }, [activeView, remoteFilesVisible, startUpload, terminalStatus]);
+
+  const openRemoteExternal = useCallback(async (entry: RemoteEntry, chooser: boolean) => {
+    const sessionId = remoteSessionIdRef.current;
+    if (!IS_TAURI || !sessionId || !entry.isRegular) return;
+    if (runsCodeWhenOpened(entry.name) && !await confirmAction(`“${entry.name}” runs code on this computer when opened with its default program. Open it only if you trust this server.`, "Run this file?", "Open")) return;
+    setSessionNotice(`Downloading ${entry.name} to open it…`);
+    const listener: { stop: UnlistenFn | null } = { stop: null };
+    try {
+      const localPath = await invoke<string>("local_open_prepare", { name: entry.name });
+      const finished = new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error("The download took too long.")), 5 * 60 * 1000);
+        void listen<SshTransferEvent>("sftp://transfer", (event) => {
+          const transfer = event.payload;
+          if (transfer.terminalId !== sessionId || transfer.direction !== "download" || transfer.source !== entry.path) return;
+          if (transfer.state === "completed") { window.clearTimeout(timer); resolve(); }
+          if (transfer.state === "failed" || transfer.state === "cancelled") { window.clearTimeout(timer); reject(new Error(transfer.error ?? `The download was ${transfer.state}.`)); }
+        }).then((unlisten) => { listener.stop = unlisten; });
+      });
+      await invoke("ssh_download", { terminalId: sessionId, request: { remotePath: entry.path, localPath, protocol: "sftp", overwrite: true, recursive: false } });
+      await finished;
+      await invoke("local_open_file", { path: localPath, chooser });
+      setSessionNotice(null);
+    } catch (error) {
+      setSessionNotice(null);
+      setConnectionError(`Could not open ${entry.name}: ${String(error instanceof Error ? error.message : error)}`);
+    } finally {
+      listener.stop?.();
+    }
+  }, []);
 
   const retryTransfer = useCallback(async (transfer: SshTransferEvent) => {
     if (!IS_TAURI) {
@@ -4260,13 +4857,17 @@ function App() {
   }, [remoteSessionId]);
 
   useEffect(() => {
-    if (activeView === "monitor" && remoteSessionId && remoteProtocol === "ssh" && remoteMonitorStatus === "idle") {
+    const wanted = activeView === "monitor" || (monitorBar && activeView === "terminal");
+    if (wanted && remoteSessionId && remoteProtocol === "ssh" && remoteMonitorStatus === "idle") {
       void collectRemoteMonitor();
     }
-  }, [activeView, collectRemoteMonitor, remoteMonitorStatus, remoteProtocol, remoteSessionId]);
+  }, [activeView, collectRemoteMonitor, monitorBar, remoteMonitorStatus, remoteProtocol, remoteSessionId]);
 
   useEffect(() => {
-    if (!remoteMonitorLive || activeView !== "monitor" || !remoteSessionId || remoteProtocol !== "ssh") return;
+    const pollSeconds = remoteMonitorLive && activeView === "monitor" ? remoteMonitorIntervalSeconds : MONITOR_BAR_INTERVAL_SECONDS;
+    const barWanted = monitorBar && activeView === "terminal";
+    if (!(remoteMonitorLive && activeView === "monitor") && !barWanted) return;
+    if (!remoteSessionId || remoteProtocol !== "ssh") return;
     let disposed = false;
     let timer: number | undefined;
     const generation = ++remoteMonitorGenerationRef.current;
@@ -4275,7 +4876,7 @@ function App() {
       if (disposed) return;
       await collectRemoteMonitor();
       if (!disposed && generation === remoteMonitorGenerationRef.current) {
-        timer = window.setTimeout(refresh, remoteMonitorIntervalSeconds * 1000);
+        timer = window.setTimeout(refresh, pollSeconds * 1000);
       }
     };
 
@@ -4285,7 +4886,7 @@ function App() {
       remoteMonitorGenerationRef.current += 1;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [activeView, collectRemoteMonitor, remoteMonitorIntervalSeconds, remoteMonitorLive, remoteProtocol, remoteSessionId]);
+  }, [activeView, collectRemoteMonitor, monitorBar, remoteMonitorIntervalSeconds, remoteMonitorLive, remoteProtocol, remoteSessionId]);
 
   useEffect(() => {
     if (!IS_TAURI) return;
@@ -4364,7 +4965,7 @@ function App() {
     const inTerminal = (event: KeyboardEvent) => event.target instanceof HTMLElement && Boolean(event.target.closest(".xterm"));
     const isEmergency = (event: KeyboardEvent) => event.key === "Escape" || matchesShortcut(event, settings.keyboard.emergencyBroadcastDisable);
     const onEmergencyKeyDown = (event: KeyboardEvent) => {
-      if (!isEmergency(event) && !broadcastOpen && !editingRemoteFile && !document.querySelector("dialog[open]")
+      if (!isEmergency(event) && !broadcastOpen && editorDocs.length === 0 && !document.querySelector("dialog[open]")
           && inTerminal(event)
           && (matchesShortcut(event, settings.keyboard.nextTab) || matchesShortcut(event, settings.keyboard.previousTab))) {
         event.preventDefault();
@@ -4402,7 +5003,7 @@ function App() {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (isEmergency(event) || broadcastOpen) return;
-      if (editingRemoteFile || document.querySelector("dialog[open]")) {
+      if (editorDocs.length > 0 || document.querySelector("dialog[open]")) {
         if (matchesShortcut(event, settings.keyboard.closeTab)) event.preventDefault();
         return;
       }
@@ -4552,7 +5153,7 @@ function App() {
       window.removeEventListener("keydown", onTerminalKeyDown, true);
       window.removeEventListener("keydown", onPageKeyDown);
     };
-  }, [activeTerminalId, activeView, adjustTerminalFontSize, broadcastOpen, cancelMacro, closeBroadcastSettings, closeTerminal, closeTerminalSearch, closing, copyTerminalSelection, cycleTerminal, editingRemoteFile, focusPane, macroRecording, macroRun, moveTerminal, openSplit, renameTerminal, reopenClosedTerminal, requestTerminalFocus, selectedTerminalId, settings.keyboard, showTerminalTab, startNewTerminal, stopBroadcast, stopMacroRecording, terminalLayout, terminalSearchOpen, terminalTabs]);
+  }, [activeTerminalId, activeView, adjustTerminalFontSize, broadcastOpen, cancelMacro, closeBroadcastSettings, closeTerminal, closeTerminalSearch, closing, copyTerminalSelection, cycleTerminal, editorDocs.length, focusPane, macroRecording, macroRun, moveTerminal, openSplit, renameTerminal, reopenClosedTerminal, requestTerminalFocus, selectedTerminalId, settings.keyboard, showTerminalTab, startNewTerminal, stopBroadcast, stopMacroRecording, terminalLayout, terminalSearchOpen, terminalTabs]);
 
   // Typing stays instant: the list catches up with the deferred query.
   const deferredSearch = useDeferredValue(search);
@@ -4561,11 +5162,21 @@ function App() {
     return matchesSearch && (!favoritesOnly || session.favorite) && (!recentOnly || session.lastUsedAt != null);
   }).sort((first, second) => recentOnly ? (second.lastUsedAt ?? 0) - (first.lastUsedAt ?? 0) : first.name.localeCompare(second.name, undefined, { numeric: true, sensitivity: "base" })), [deferredSearch, favoritesOnly, recentOnly, sessionRows]);
   const localSessionCount = filteredSessions.filter((session) => session.type === "LOCAL").length;
-  const remoteSessionCount = filteredSessions.filter((session) => session.type !== "LOCAL").length;
+  const webQuery = search.trim().toLowerCase();
+  const visibleWebBookmarks = useMemo(() => IS_TAURI && !favoritesOnly && !recentOnly ? webBookmarks.filter((item) => !webQuery || `${item.name} ${item.url}`.toLowerCase().includes(webQuery)) : [], [favoritesOnly, recentOnly, webBookmarks, webQuery]);
+  const remoteSessionCount = filteredSessions.filter((session) => session.type !== "LOCAL").length + visibleWebBookmarks.length;
   // The session tree can hold thousands of imported rows: rebuild it only when its data changes, not on every app render.
-  const sessionActionsRef = useRef({ savedSessions, connectSavedSession, openSavedLocalSession, startNewTerminal, deleteSavedSession, toggleFavorite, openSessionGroup });
+  const duplicateFromList = useCallback(async (session: SavedSession) => {
+    try {
+      const copyName = await duplicateSavedSession(session);
+      if (copyName) setSessionNotice(`Duplicated as ${copyName}.`);
+    } catch (error) {
+      setConnectionError(`Session duplicate failed: ${String(error)}`);
+    }
+  }, [duplicateSavedSession]);
+  const sessionActionsRef = useRef({ savedSessions, connectSavedSession, openSavedLocalSession, startNewTerminal, deleteSavedSession, duplicateFromList, toggleFavorite, openSessionGroup });
   useEffect(() => {
-    sessionActionsRef.current = { savedSessions, connectSavedSession, openSavedLocalSession, startNewTerminal, deleteSavedSession, toggleFavorite, openSessionGroup };
+    sessionActionsRef.current = { savedSessions, connectSavedSession, openSavedLocalSession, startNewTerminal, deleteSavedSession, duplicateFromList, toggleFavorite, openSessionGroup };
   });
   const groupRunning = Boolean(groupRun?.running);
   const activeSavedId = activeTerminal?.savedId ?? activeTerminal?.profileId;
@@ -4579,6 +5190,9 @@ function App() {
               }} onEdit={session.id ? () => {
                 const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                 if (saved) setEditingSession(saved);
+              } : undefined} onDuplicate={session.id ? () => {
+                const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
+                if (saved) void sessionActionsRef.current.duplicateFromList(saved);
               } : undefined} onDelete={session.id ? () => {
                 const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                 if (saved) void sessionActionsRef.current.deleteSavedSession(saved);
@@ -4588,7 +5202,12 @@ function App() {
             {(() => {
               const remoteRows = filteredSessions.filter((session) => session.type === "SSH" || session.type === "TELNET" || session.type === "SERIAL" || session.type === "RDP" || session.type === "VNC");
               const grouped = new Map(groupSessionsByFolder(remoteRows).map(([folder, sessions]) => [normalizeFolder(folder, "Unfiled"), sessions] as const));
-              const nodes = folderTree(remoteRows.map((session) => normalizeFolder(session.folder, "Unfiled")));
+              const webByFolder = new Map<string, WebBookmark[]>();
+              for (const item of visibleWebBookmarks) {
+                const key = normalizeFolder(item.folder, "Unfiled");
+                webByFolder.set(key, [...(webByFolder.get(key) ?? []), item]);
+              }
+              const nodes = folderTree([...remoteRows.map((session) => normalizeFolder(session.folder, "Unfiled")), ...webByFolder.keys()]);
               const sshIdsByFolder = sshSessionIdsByFolder(remoteRows);
               const folded = search ? new Set<string>() : collapsedFolders;
               const hidden = (path: string) => [...folded].some((collapsed) => path !== collapsed && inFolder(path, collapsed));
@@ -4600,22 +5219,34 @@ function App() {
                 const ids = sshIdsByFolder.get(node.path) ?? [];
                 const sshCount = ids.length;
                 items.push({ key: `folder:${node.path}`, height: FOLDER_ITEM_HEIGHT, depth: node.depth, node: (
-                <div className="folder-heading nested-folder" style={{ "--folder-hue": groupHue(node.path) } as CSSProperties}>
+                <div onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setTreeMenu({ kind: "folder", path: node.path, x: event.clientX, y: event.clientY }); }} className={`folder-heading nested-folder${folderStyles[node.path]?.color ? " colored" : ""}`} style={{ "--folder-hue": groupHue(node.path), "--folder-color": folderStyles[node.path]?.color } as CSSProperties}>
                   <button type="button" className="folder-toggle" aria-expanded={!collapsed} title={node.path} onClick={() => setCollapsedFolders((current) => { const next = new Set(current); if (next.has(node.path)) next.delete(node.path); else next.add(node.path); return next; })}>
-                    {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}<Folder size={12} /> <span className="folder-name">{node.name}</span>
+                    {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}<FolderGlyph icon={folderStyles[node.path]?.icon} image={folderStyles[node.path]?.image} /> <span className="folder-name">{node.name}</span>
                   </button>
+                  <button type="button" className="folder-open-all folder-edit-btn" aria-label={`Edit folder ${node.path}`} title="Edit folder: name, color, icon" onClick={() => setEditingFolder(node.path)}><Pencil size={11} /></button>
                   {sshCount > 0 && <button type="button" className="folder-open-all" aria-label={`Open all ${sshCount} SSH sessions in ${node.path}`} title={`Open all ${sshCount} SSH session${sshCount === 1 ? "" : "s"} (${GROUP_OPEN_CONCURRENCY} at a time)`} disabled={groupRunning} onClick={() => void sessionActionsRef.current.openSessionGroup(node.path, ids)}><Play size={11} /></button>}
                   {sshCount > 1 && <button type="button" className="folder-open-all" aria-label={`Choose sessions to open in ${node.path}`} title="Choose sessions to open" disabled={groupRunning} onClick={() => setGroupPickScope({ path: node.path, ids })}><ListChecks size={11} /></button>}
                   <button type="button" className={`folder-open-all folder-pin ${pinnedGroups.includes(node.path) ? "selected" : ""}`} aria-pressed={pinnedGroups.includes(node.path)} aria-label={`${pinnedGroups.includes(node.path) ? "Unpin" : "Pin"} group ${node.path}`} title={pinnedGroups.includes(node.path) ? "Unpin group" : "Pin group to the top"} onClick={() => togglePinnedGroup(node.path)}><Star size={11} fill={pinnedGroups.includes(node.path) ? "currentColor" : "none"} /></button>
                   <span>{node.total}</span>
                 </div>) });
-                for (const session of sessions) items.push({ key: `session:${session.id ?? session.name}`, height: SESSION_ITEM_HEIGHT, depth: node.depth, node: (
-                  <SessionRow {...session} active={session.id === activeSavedId} accent={sessionAccents.get(session.id ?? "")} onSelect={() => {
+                for (const web of collapsed ? [] : webByFolder.get(node.path) ?? []) items.push({ key: `web:${web.id}`, height: SESSION_ITEM_HEIGHT, depth: node.depth + 1, node: (
+                  <SessionRow id={web.id} name={web.name} detail={new URL(web.url).host} type="WEB" folder={node.path} active={false} favorite={false} tags={[]}
+                    onSelect={() => openWebTab(web.url, web.name)} onEdit={() => setEditingWeb(web)}
+                    onDuplicate={() => saveWebBookmarks([...webBookmarks, { ...web, id: crypto.randomUUID(), name: `${web.name} copy` }])}
+                    onDelete={() => saveWebBookmarks(webBookmarks.filter((item) => item.id !== web.id))} onToggleFavorite={() => undefined} />) });
+                for (const session of sessions) items.push({ key: `session:${session.id ?? session.name}`, height: SESSION_ITEM_HEIGHT, depth: node.depth + 1, node: (
+                  <SessionRow {...session} onMenu={session.id ? (event) => { event.preventDefault(); event.stopPropagation(); setTreeMenu({ kind: "session", id: session.id ?? "", x: event.clientX, y: event.clientY }); } : undefined} active={session.id === activeSavedId} accent={sessionAccents.get(session.id ?? "")} onSelect={() => {
                     const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                     if (saved) void sessionActionsRef.current.connectSavedSession(saved, true);
-                  }} onEdit={session.id ? () => {
+                  }} onSftp={session.type === "SSH" && session.id ? () => {
+                    const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
+                    if (saved) void sessionActionsRef.current.connectSavedSession(saved, true).then(() => setActiveView("files"));
+                  } : undefined} onEdit={session.id ? () => {
                     const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                     if (saved) setEditingSession(saved);
+                  } : undefined} onDuplicate={session.id ? () => {
+                    const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
+                    if (saved) void sessionActionsRef.current.duplicateFromList(saved);
                   } : undefined} onDelete={session.id ? () => {
                     const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                     if (saved) void sessionActionsRef.current.deleteSavedSession(saved);
@@ -4636,7 +5267,7 @@ function App() {
                 <VirtualRows items={items} />
               </>;
             })()}
-  </>, [activeSavedId, collapsedFolders, filteredSessions, groupRunning, localSessionCount, pinnedGroups, remoteSessionCount, search, sessionAccents, togglePinnedGroup]);
+  </>, [activeSavedId, collapsedFolders, filteredSessions, folderStyles, groupRunning, localSessionCount, pinnedGroups, remoteSessionCount, search, sessionAccents, togglePinnedGroup, openWebTab, saveWebBookmarks, visibleWebBookmarks, webBookmarks]);
   const activeTransferCount = transfers.filter((transfer) => !["completed", "cancelled", "failed"].includes(transfer.state)).length;
   const activeTunnelCount = tunnels.filter((tunnel) => !["stopped", "failed"].includes(tunnel.state)).length;
   const isDesktopTab = remoteProtocol === "rdp" || remoteProtocol === "vnc";
@@ -4660,19 +5291,23 @@ function App() {
     onSetPermissions={setRemotePermissions}
     onCopyPath={copyRemotePath}
     onEdit={openRemoteTextFile}
+    onOpenExternal={openRemoteExternal}
     onCancelTransfer={cancelTransfer}
     onRetryTransfer={retryTransfer}
   />;
 
   const renderTerminalPane = useCallback((terminal: WorkspaceTerminal) => {
     const isDesktop = (terminal.remoteProtocol === "rdp" || terminal.remoteProtocol === "vnc") && terminal.remoteDesktopRequest;
-    return isDesktop ? <RemoteDesktopViewport workspaceId={terminal.id} instanceKey={terminal.instanceKey} request={terminal.remoteDesktopRequest!} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} /> : <TerminalViewport label={terminal.label} theme={terminalTheme} fontFamily={terminalFont} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} fontSize={settings.appearance.fontSize} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickPaste={terminalAppearance.rightClickPaste} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onBell={handleTerminalBell} />;
-  }, [terminalTheme, terminalFont, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalBell, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, settings.appearance.fontSize, settings.general.confirmMultilinePaste, settings.terminal.copyOnSelect, settings.terminal.cursorBlink, settings.terminal.scrollbackLines, terminalAppearance.rightClickPaste]);
+    const detached = detachedTabs.includes(terminal.id);
+    if (terminal.webUrl) return <WebTabPane key={`${terminal.id}:${terminal.webUrl}`} tabId={terminal.id} url={terminal.webUrl} onError={setConnectionError} />;
+    const view = isDesktop ? <RemoteDesktopViewport workspaceId={terminal.id} instanceKey={terminal.instanceKey} request={terminal.remoteDesktopRequest!} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} /> : <TerminalViewport label={terminal.label} theme={terminalTheme} fontFamily={terminalFont} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} fontSize={settings.appearance.fontSize} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickPaste={terminalAppearance.rightClickPaste} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onBell={handleTerminalBell} />;
+    return <>{view}{detached && <div className="detached-overlay"><span>This tab is open in its own window.</span><button type="button" onClick={() => reattachTab(terminal.id)}><ArrowLeftToLine size={16} /> Reattach this tab</button></div>}</>;
+  }, [detachedTabs, reattachTab, terminalTheme, terminalFont, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalBell, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, settings.appearance.fontSize, settings.general.confirmMultilinePaste, settings.terminal.copyOnSelect, settings.terminal.cursorBlink, settings.terminal.scrollbackLines, terminalAppearance.rightClickPaste]);
 
   if (closing) return <main className={`app-shell shutdown-state theme-${colorTheme}`}><section role="status" aria-live="polite"><LoaderCircle className="spin" size={24} aria-hidden="true" /><h1>Closing MobaRust</h1><p>Closing local terminals and finishing SSH file cleanup before exiting.</p></section></main>;
 
   return (
-    <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${focusMode ? "focus-mode" : ""} ${railOpen ? "rail-open" : ""} theme-${colorTheme}`} style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties} onClick={() => tabMenu && setTabMenu(null)}>
+    <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${focusMode ? "focus-mode" : ""} ${railOpen ? "rail-open" : ""} theme-${colorTheme}`} style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties} onClick={() => { if (tabMenu) setTabMenu(null); if (treeMenu) setTreeMenu(null); }}>
       <header className="topbar">
         <div className="brand-lockup">
           <div className="brand-mark" aria-hidden="true">
@@ -4698,7 +5333,8 @@ function App() {
             { label: "Macros", hint: formatShortcut(settings.keyboard.openMacros), onSelect: () => setMacrosOpen(true) },
             { label: "Snippets", onSelect: () => setSnippetsOpen(true) },
             { label: "Credential vault", onSelect: () => setCredentialsOpen(true) },
-            { label: "Network diagnostics", onSelect: () => setActiveView("diagnostics") },
+            { label: "SSH key generator", onSelect: () => setToolsTab("keygen") }, { label: "Network scanner", onSelect: () => setToolsTab("scanner") }, { label: "Wake-on-LAN", onSelect: () => setToolsTab("wol") }, { label: "Network diagnostics", onSelect: () => setActiveView("diagnostics") },
+            { label: "Base64 / hash / text converters", onSelect: () => setToolsTab("text") }, { label: "Text diff", onSelect: () => setToolsTab("diff") },
             { label: "Audit history", onSelect: () => setActiveView("audit") },
           ]}><Wrench size={14} /> Tools <ChevronDown size={12} /></MenuButton>
           <button className="theme-toggle" aria-label={`Switch to ${colorTheme === "dark" ? "light" : "dark"} mode`} title={`Switch to ${colorTheme === "dark" ? "light" : "dark"} mode`} disabled={themeSaving} onClick={() => void toggleTheme()}>
@@ -4712,6 +5348,26 @@ function App() {
           </button>
         </div>
       </header>
+      <nav className="ribbon" aria-label="Main toolbar">
+        <button type="button" className={`ribbon-item ribbon-sidebar-toggle ${sidebarOpen ? "open" : "closed"}`} onClick={() => setSidebarOpen((open) => !open)} aria-pressed={sidebarOpen} title={sidebarOpen ? "Hide the sessions panel" : "Show the sessions panel"}><span className="ribbon-sidebar-icon">{sidebarOpen ? <PanelLeftClose size={20} /> : <PanelLeftOpen size={20} />}</span><span>Sessions</span></button>
+        <button type="button" className="ribbon-item" onClick={() => setQuickConnectOpen(true)}><Network size={20} /><span>New session</span></button>
+        <button type="button" className="ribbon-item" onClick={() => startNewTerminal()}><TerminalIcon size={20} /><span>Terminal</span></button>
+        {IS_TAURI && <button type="button" className="ribbon-item" onClick={() => { setQuickConnectBrowser(true); setQuickConnectOpen(true); }} title="Save a web page and open it in a browser window"><Globe size={20} /><span>Browser</span></button>}
+        <button type="button" className="ribbon-item" onClick={() => openSplit("right")}><PanelRight size={20} /><span>Split</span></button>
+        <button type="button" className="ribbon-item" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={20} /><span>MultiExec</span></button>
+        <button type="button" className="ribbon-item" onClick={() => setActiveView("tunnels")}><ExternalLink size={20} /><span>Tunneling</span></button>
+        <button type="button" className="ribbon-item" onClick={() => setActiveView("files")}><Download size={20} /><span>SFTP</span></button>
+        <MenuButton className="ribbon-item" label="Tools" items={[
+          { label: "Macros", hint: formatShortcut(settings.keyboard.openMacros), onSelect: () => setMacrosOpen(true) },
+          { label: "Snippets", onSelect: () => setSnippetsOpen(true) },
+          { label: "Credential vault", onSelect: () => setCredentialsOpen(true) },
+          { label: "SSH key generator", onSelect: () => setToolsTab("keygen") }, { label: "Network scanner", onSelect: () => setToolsTab("scanner") }, { label: "Wake-on-LAN", onSelect: () => setToolsTab("wol") }, { label: "Network diagnostics", onSelect: () => setActiveView("diagnostics") },
+          { label: "Base64 / hash / text converters", onSelect: () => setToolsTab("text") }, { label: "Text diff", onSelect: () => setToolsTab("diff") },
+          { label: "Audit history", onSelect: () => setActiveView("audit") },
+        ]}><Wrench size={20} /><span>Tools</span></MenuButton>
+        <button type="button" className="ribbon-item" onClick={openSettings}><Settings2 size={20} /><span>Settings</span></button>
+        <button type="button" className="ribbon-item" onClick={() => setHelpOpen(true)}><CircleHelp size={20} /><span>Help</span></button>
+      </nav>
 
       <div className="app-body">
         <aside className="sidebar">
@@ -4740,7 +5396,7 @@ function App() {
             <button type="button" aria-pressed={recentOnly} onClick={() => { setFavoritesOnly(false); setRecentOnly(true); }}>Recent</button>
           </div>
 
-          <div className="session-list">
+          <div className="session-list" onContextMenu={(event) => { event.preventDefault(); setTreeMenu({ kind: "root", x: event.clientX, y: event.clientY }); }}>
             <div className="list-heading"><span>{recentOnly ? "Recent sessions" : favoritesOnly ? "Favorite sessions" : "Sessions"}</span><MenuButton buttonRef={batchEditorButtonRef} className="session-menu-button" label="Import and manage sessions" items={[
               { label: "Import from MobaXterm…", disabled: !!sessionListError, onSelect: () => setMobaXtermImportOpen(true) },
               { label: "Import OpenSSH config…", disabled: !!sessionListError, onSelect: importOpenSshConfig },
@@ -4754,7 +5410,9 @@ function App() {
                 {sessionListError.canRestore && <button type="button" className="outline-button" onClick={restoreSessions}>Restore export</button>}</div>
             </div>}
             {sessionTree}
-            {!sessionListError && filteredSessions.length === 0 && (search || favoritesOnly || recentOnly) && <div className="empty-search">No matching sessions</div>}
+            {!sessionListError && filteredSessions.length === 0 && (search || favoritesOnly || recentOnly) && <div className="empty-search">No matching sessions
+              {search.trim() && !favoritesOnly && !recentOnly && <button type="button" className="outline-button" onClick={() => { setQuickConnectHost(search.trim()); setQuickConnectOpen(true); }}><Plus size={13} /> Create session for “{search.trim()}”</button>}
+            </div>}
             {IS_TAURI && sessionsLoadedRef.current && !sessionListError && savedSessions.every((session) => session.protocol === "LOCAL") && !search && !favoritesOnly && !recentOnly && <div className="first-run">
               <strong>Add your servers</strong>
               <p>Bring the sessions you already have, or connect to one now.</p>
@@ -4786,9 +5444,7 @@ function App() {
         </aside>
 
         <section className="workspace">
-          {!sidebarOpen && <button className="floating-sidebar-button" onClick={() => setSidebarOpen(true)} aria-label="Expand sidebar"><PanelLeftClose size={16} /></button>}
           <div className="workspace-messages">
-          {connectionError && !quickConnectOpen && activeView !== "files" && <div className="connect-error workspace-error" role="alert"><span>{connectionError}</span><button type="button" className="icon-button" aria-label="Dismiss error" onClick={() => setConnectionError(null)}><X size={14} /></button></div>}
           {sessionNotice && <div className={`workspace-notice${typeof sessionNotice === "string" ? "" : " workspace-notice-review"}`} role="status">
             {typeof sessionNotice === "string" ? <CheckCircle2 size={14} /> : <CircleHelp size={14} />}
             <div><span>{typeof sessionNotice === "string" ? sessionNotice : sessionNotice.message}</span>
@@ -4814,17 +5470,20 @@ function App() {
                   <div className="terminal-toolbar">
                     <div className="terminal-tab-strip" role="group" aria-label="Terminal sessions">{terminalTabs.map((terminal) => {
                       const selected = terminal.id === selectedTerminalId;
-                      const accent = sessionAccentOptions[sessionAccents.get(terminal.savedId ?? terminal.profileId ?? "") ?? "default"].hue ?? terminal.hue;
+                      const accent = tabColors[terminal.id] ?? sessionAccentOptions[sessionAccents.get(terminal.savedId ?? terminal.profileId ?? "") ?? "default"].hue ?? terminal.hue;
+                      const pinned = pinnedTabs.includes(terminal.id);
                       return (
-                        <div key={terminal.id} className={`terminal-tab ${selected ? "selected" : ""}`} style={accent ? { "--tab-hue": accent } as CSSProperties : undefined} title={terminal.remoteHost ? `${terminal.label} · ${terminal.remoteHost}` : terminal.label}
+                        <div key={terminal.id} data-tab-id={terminal.id} onPointerDown={(event) => startTabDrag(event, terminal.id)} className={`terminal-tab ${selected ? "selected" : ""}${pinned ? " pinned" : ""}${tabDrop?.id === terminal.id ? (tabDrop.after ? " drop-after" : " drop-before") : ""}`} style={accent ? { "--tab-hue": accent } as CSSProperties : undefined} title={terminal.remoteHost ? `${terminal.label} · ${terminal.remoteHost}` : terminal.label}
                           onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeTerminal(terminal.id); } }}
                           onContextMenu={(event) => { event.preventDefault(); setTabMenu({ id: terminal.id, x: event.clientX, y: event.clientY }); }}>
-                          <button type="button" className="terminal-tab-select" aria-pressed={selected} onClick={() => showTerminalTab(terminal.id)}>
+                          <button type="button" className="terminal-tab-select" aria-pressed={selected} onClick={() => { if (!suppressTabClickRef.current) showTerminalTab(terminal.id); }}>
                             <span className={`terminal-tab-dot terminal-tab-dot-${terminal.status}`} />
                             <span>{terminal.label}</span>
-                            <span className="terminal-tab-meta">{terminal.status === "connected" && terminal.remoteProtocol === "ssh" ? null : terminal.status === "connected" ? terminal.remoteProtocol ?? localShellLabel(terminal.localTarget) ?? "local" : terminal.status}</span>
+                            <span className="terminal-tab-meta">{terminal.status === "connected" && terminal.remoteProtocol === "ssh" ? null : terminal.status === "connected" ? terminal.webUrl ? "WEB" : terminal.remoteProtocol ?? localShellLabel(terminal.localTarget) ?? "local" : terminal.status}</span>
                           </button>
-                          <button type="button" className="terminal-tab-close" aria-label={`Close ${terminal.label}`} title={`Close ${terminal.label}`} onClick={() => closeTerminal(terminal.id)}><X size={13} /></button>
+                          {selected && <span className="terminal-tab-notch" aria-hidden="true" />}
+                          {pinned ? <button type="button" className="terminal-tab-close" aria-label={`Unpin ${terminal.label}`} title="Unpin tab" onClick={() => togglePinTab(terminal.id)}><Pin size={12} /></button>
+                            : <button type="button" className="terminal-tab-close" aria-label={`Close ${terminal.label}`} title={`Close ${terminal.label}`} onClick={() => closeTerminal(terminal.id)}><X size={13} /></button>}
                         </div>
                       );
                     })}</div>
@@ -4860,6 +5519,7 @@ function App() {
                     <ul>{groupRun.items.map((item) => <li key={item.id} className={`group-run-${item.status}`} title={item.error?.message}><span className={`terminal-tab-dot terminal-tab-dot-${item.status === "connected" ? "connected" : item.status === "failed" ? "error" : item.status === "connecting" ? "starting" : "closed"}`} />{item.name}{item.status !== "connected" && <small>{item.status}</small>}</li>)}</ul>
                   </div>}
                   <div className="terminal-workspace-content">
+                    {sftpDockVisible && <SftpDock panelRef={sftpDockRef}>{remoteFiles}</SftpDock>}
                     {terminalTabs.length === 0 && <div className="terminal-empty">
                       <strong>No terminal open</strong>
                       <div>
@@ -4869,9 +5529,9 @@ function App() {
                       </div>
                     </div>}
                     <div className={`terminal-frame terminal-tabs-frame ${terminalLayout.kind === "split" ? "terminal-frame-has-layout" : "terminal-frame-single"}`}><TerminalLayoutView node={terminalLayout} terminals={terminalTabs} background={terminalTheme.background} broadcastTargets={activeBroadcastTargets} broadcastPaused={broadcastPaused} configuringBroadcast={broadcastOpen} renderPane={renderTerminalPane} onFocus={broadcastEnabled ? setBroadcastFocusId : setActiveTerminalId} onPaneClick={(id) => terminalInstancesRef.current.get(id)?.terminal.focus()} onPaneMenu={(id, x, y) => setTabMenu({ id, x, y, inTerminal: true })} onStartResize={beginSplitResize} onAdjustResize={adjustSplitRatio} onResetResize={resetSplitRatio} /></div>
-                    {sftpDockVisible && <SftpDock panelRef={sftpDockRef}>{remoteFiles}</SftpDock>}
                   </div>
-                  <div className="terminal-statusbar"><span><span className="status-square" /> {activeTerminal ? terminalStatus : "no terminal"}</span><span>{!activeTerminal ? null : remoteProtocol ? `${remoteProtocol} transport` : "local process"}</span><span>{settings.appearance.fontSize}px</span><span className="terminal-status-spacer" />{remoteProtocol === "telnet" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectTelnet()}><RefreshCw size={12} /> Reconnect Telnet</button>}{remoteProtocol === "serial" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectSerial()}><RefreshCw size={12} /> Reconnect serial</button>}<span>v{appVersion}</span></div>
+                  <div className="terminal-statusbar"><span><span className="status-square" /> {activeTerminal ? terminalStatus : "no terminal"}</span><span>{!activeTerminal ? null : remoteProtocol ? `${remoteProtocol} transport` : "local process"}</span><span>{settings.appearance.fontSize}px</span><span className="terminal-status-spacer" />{remoteProtocol === "ssh" && remoteSessionId && <MonitorBarToggle on={monitorBar} onChange={(on) => { setMonitorBar(on); writeUiPref("monitorBar", on ? "1" : "0"); }} />}{remoteProtocol === "telnet" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectTelnet()}><RefreshCw size={12} /> Reconnect Telnet</button>}{remoteProtocol === "serial" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectSerial()}><RefreshCw size={12} /> Reconnect serial</button>}<span>v{appVersion}</span></div>
+                  {monitorBar && remoteProtocol === "ssh" && remoteSessionId && <MonitorStrip snapshot={remoteMonitor} />}
               </section>
               {activeView === "files" && hasSshSession ? (
                 remoteFiles
@@ -4915,30 +5575,119 @@ function App() {
         { label: "Reopen closed tab", hint: formatShortcut("Mod+Shift+T"), icon: RefreshCw, run: reopenClosedTerminal },
         { label: "Broadcast input", hint: formatShortcut("Mod+Shift+D"), icon: Radio, run: () => { stopBroadcast(); setBroadcastOpen(true); } },
       ]} sessions={savedSessions.map((session) => ({ label: session.name, hint: session.protocol, icon: session.protocol === "LOCAL" ? TerminalIcon : Server, run: () => void connectSavedSession(session, true) }))} onClose={() => setPaletteOpen(false)} onNewTerminal={() => startNewTerminal()} onNewShell={startExplicitShell} onNewWslTerminal={openWslTerminalPicker} onQuickConnect={() => { setQuickConnectOpen(true); setPaletteOpen(false); }} onOpenFiles={openSftpView} onOpenSettings={() => { openSettings(); setPaletteOpen(false); }} onOpenCredentials={() => { setCredentialsOpen(true); setPaletteOpen(false); }} onOpenSnippets={() => { setSnippetsOpen(true); setPaletteOpen(false); }} onOpenMacros={() => { setMacrosOpen(true); setPaletteOpen(false); }} onOpenAudit={() => { setActiveView("audit"); setPaletteOpen(false); }} onToggleSidebar={() => { setSidebarOpen((open) => !open); setPaletteOpen(false); }} onFocusPane={focusPane} onSaveTerminalOutput={() => void saveTerminalOutput()} />}
+      {toolsTab && <ToolsModal initialTab={toolsTab} onClose={() => setToolsTab(null)} onConnectHost={(host) => { setQuickConnectHost(host); setQuickConnectOpen(true); }} onOpenDiagnostics={() => setActiveView("diagnostics")} />}
       {helpOpen && <HelpModal keyboard={settings.keyboard} onClose={() => setHelpOpen(false)} />}
-      {quickConnectOpen && <QuickConnectDialog error={connectionError} onClose={() => { setQuickConnectOpen(false); setConnectionError(null); }} onConnectSsh={connectNewSsh} onConnectTelnet={connectTelnet} onConnectSerial={connectSerial} onConnectRemoteDesktop={connectRemoteDesktop} />}
+      {editingWeb && <WebSessionDialog bookmark={editingWeb} folders={[...new Set([...savedSessions.map((item) => item.folder).filter(Boolean), ...webBookmarks.map((item) => item.folder ?? "")].filter(Boolean))] as string[]} onSave={(next) => { saveWebBookmarks(webBookmarks.map((item) => item.id === next.id ? next : item)); setEditingWeb(null); }} onClose={() => setEditingWeb(null)} />}
+      {quickConnectOpen && <QuickConnectDialog initialHost={quickConnectHost} error={connectionError} allowBrowser={IS_TAURI} startOnBrowser={quickConnectBrowser} onOpenWeb={(url, title) => { openWebTab(url, title); setQuickConnectOpen(false); setQuickConnectBrowser(false); }} onClose={() => { setQuickConnectOpen(false); setQuickConnectBrowser(false); setQuickConnectHost(""); setConnectionError(null); }} onConnectSsh={connectNewSsh} onConnectTelnet={connectTelnet} onConnectSerial={connectSerial} onConnectRemoteDesktop={connectRemoteDesktop} />}
       {tunnelDraft && <TunnelDialog kind={tunnelDraft.kind} onClose={() => setTunnelDraft(null)} onStart={startTunnel} />}
       {wslTerminalOpen && <WslTerminalDialog onClose={() => setWslTerminalOpen(false)} onSelect={startWslTerminal} />}
       {editingSession && <SessionEditor session={editingSession} savedAccent={sessionAccents.get(editingSession.id) ?? "default"} savedRunWithoutAsking={startupPreapproved(editingSession.id, editingSession.startup_command)} onClose={() => setEditingSession(null)} onSave={saveEditedSession} onDuplicate={duplicateSavedSession} />}
+      {exportOpen && <ExportSessionsDialog onCancel={() => setExportOpen(false)} onExport={(choice) => void runExport(choice)} />}
+      {credentialAsk && <CredentialPromptDialog spec={credentialAsk.spec}
+        onSubmit={(answer) => { credentialAsk.resolve(answer); setCredentialAsk(null); }}
+        onCancel={() => { credentialAsk.resolve(null); setCredentialAsk(null); }} />}
+      {connectionError && !credentialAsk && connectFailures.length === 0 && !quickConnectOpen && activeView !== "files" && <ErrorDialog message={connectionError} onClose={() => setConnectionError(null)} />}
+      {connectFailures.length > 0 && <ConnectFailureDialog key={connectFailures[0].id} failure={connectFailures[0]} queued={connectFailures.length - 1}
+        onClose={() => setConnectFailures((current) => current.slice(1))}
+        onPassword={connectFailures[0].kind === "agent" && failedAttemptsRef.current.has(connectFailures[0].id) ? () => {
+          const attempt = failedAttemptsRef.current.get(connectFailures[0].id);
+          setConnectFailures((current) => current.slice(1));
+          if (attempt) void connectSsh({ ...attempt.request, auth: { method: "keyboardInteractivePrompt" } }, false, attempt.label, attempt.origin);
+        } : undefined}
+        onEdit={(() => {
+          const saved = savedSessions.find((item) => item.id === connectFailures[0].savedId);
+          return saved ? () => { setConnectFailures([]); setEditingSession(saved); } : undefined;
+        })()} />}
+      {editingFolder && <FolderEditModal key={editingFolder} path={editingFolder} name={editingFolder.split("/").pop() ?? editingFolder} renamable={editingFolder !== "Unfiled"} style={folderStyles[editingFolder] ?? {}} onClose={() => setEditingFolder(null)} onSave={(result) => applyFolderEdit(editingFolder, result)} />}
       {batchEditorOpen && <SessionBatchEditor sessions={savedSessions} onClose={closeBatchEditor} onSave={applyBatchSessionEdit} />}
       {settingsOpen && <SettingsModal settings={settings} terminalAppearance={terminalAppearance} error={settingsError} portableVaultStatus={portableVaultStatus} onClose={() => setSettingsOpen(false)} onSave={saveSettings} onReset={resetSettings} onExport={exportSettings} onImport={importSettings} onExportDiagnostics={exportDiagnostics} onPortableCreate={createPortableVault} onPortableUnlock={unlockPortableVault} onPortableLock={lockPortableVault} />}
       {credentialsOpen && <CredentialVaultModal portableVaultStatus={portableVaultStatus} onClose={() => setCredentialsOpen(false)} onSave={saveCredential} onDelete={deleteCredential} onPortableSave={savePortableCredential} onPortableDelete={deletePortableCredential} />}
-      {editingRemoteFile && <RemoteEditorModal key={`${editingRemoteFile.sessionId}:${editingRemoteFile.document.path}:${editingRemoteFile.document.revision}`} document={editingRemoteFile.document} quitBlocked={remoteEditorQuitBlocked} onClose={closeRemoteEditor} onReload={reloadRemoteTextFile} onSave={saveRemoteTextFile} onSaveAs={saveRemoteTextFileAs} />}
+      {editorDocs.length > 0 && <RemoteEditorWorkspace docs={editorDocs} activeId={activeEditorId ?? editorDocs[0].id} quitBlocked={remoteEditorQuitBlocked} onActivate={setActiveEditorId} onCloseDoc={closeEditorDoc} onCloseAll={closeAllEditors} onOpenPath={openEditorPath} onReload={reloadRemoteTextFile} onSave={saveRemoteTextFile} onSaveAs={saveRemoteTextFileAs} />}
       {snippetsOpen && <SnippetsModal snippets={snippets} onClose={() => setSnippetsOpen(false)} onSave={saveSnippet} onDelete={deleteSnippet} onCopy={copySnippet} />}
       {macrosOpen && <MacrosModal key={recordedMacroDraft?.id ?? "macros"} initialDraft={recordedMacroDraft ?? undefined} macros={macros} terminals={terminalTabs} savedSessions={savedSessions} onClose={() => { setMacrosOpen(false); setRecordedMacroDraft(null); }} onSave={saveMacro} onDelete={deleteMacro} onRun={runMacro} />}
+      {treeMenu && <div className="tab-context-menu" role="menu" ref={(menu) => { if (menu) { menu.style.left = `${Math.max(8, Math.min(treeMenu.x, window.innerWidth - menu.offsetWidth - 8))}px`; menu.style.top = `${Math.max(8, Math.min(treeMenu.y, window.innerHeight - menu.offsetHeight - 8))}px`; } }} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTreeMenu(null); } }}>
+        {(() => {
+          const close = () => setTreeMenu(null);
+          const target = treeMenu.kind === "session" ? savedSessions.find((item) => item.id === treeMenu.id) : undefined;
+          const item = (label: string, run: () => void, danger = false, disabled = false) => <button type="button" role="menuitem" className={danger ? "danger" : undefined} disabled={disabled} onClick={() => { close(); run(); }}>{label}</button>;
+          if (treeMenu.kind === "session") {
+            if (!target) return null;
+            return <>
+              {item("Connect", () => void connectSavedSession(target, true))}
+              {item("Edit session", () => setEditingSession(target))}
+              {item("Duplicate session", () => void duplicateSavedSession(target))}
+              {item("Delete session", () => void deleteSavedSession(target), true)}
+            </>;
+          }
+          if (treeMenu.kind === "folder") {
+            const path = treeMenu.path;
+            return <>
+              {item("New session here", () => setQuickConnectOpen(true))}
+              {item("Edit folder", () => setEditingFolder(path))}
+              {item("Delete folder", () => void deleteFolder(path), true)}
+            </>;
+          }
+          return <>
+            {item("New session", () => setQuickConnectOpen(true))}
+            {item("Import sessions from MobaXterm…", () => setMobaXtermImportOpen(true))}
+            {item("Import sessions from file…", () => void importSessions())}
+            {item("Export all sessions to file…", () => exportSessions(), false, savedSessions.length === 0)}
+            {item("Clear saved sessions…", () => void clearSavedSessions(), true, savedSessions.length === 0)}
+          </>;
+        })()}
+      </div>}
+      {terminalMenu && (() => {
+        const instance = terminalInstancesRef.current.get(terminalMenu.id);
+        const id = terminalMenu.id;
+        return <TerminalContextMenu x={terminalMenu.x} y={terminalMenu.y} onClose={() => { setTerminalMenu(null); requestTerminalFocus(id); }} actions={{
+          hasSelection: Boolean(instance?.terminal.hasSelection()),
+          canSave: IS_TAURI && Boolean(instance),
+          syntax: terminalSyntax,
+          copy: () => void copyTerminalSelection(),
+          copyAll: () => { const text = instance ? terminalBufferText(instance.terminal.buffer.active) : ""; if (text) void navigator.clipboard?.writeText(text).then(() => setSessionNotice("Whole terminal buffer copied.")).catch(() => setConnectionError("Clipboard access was denied.")); else setSessionNotice("This terminal has no text to copy."); },
+          paste: () => void handleTerminalPaste(id, nativeTerminalIdsRef.current.get(id) ?? null, readClipboardText, settings.general.confirmMultilinePaste),
+          selectAll: () => instance?.terminal.selectAll(),
+          find: () => setTerminalSearchOpen(true),
+          fontLarger: () => adjustTerminalFontSize("increase"),
+          fontSmaller: () => adjustTerminalFontSize("decrease"),
+          fontReset: () => adjustTerminalFontSize("reset"),
+          clearScrollback: clearTerminalScrollback,
+          scrollTop: () => instance?.terminal.scrollToTop(),
+          scrollBottom: () => instance?.terminal.scrollToBottom(),
+          setSyntax: (mode) => chooseTerminalSyntax(id, mode),
+          runMacro: () => setMacrosOpen(true),
+          recordMacro: startMacroRecording,
+          saveToFile: () => void saveTerminalOutput(id),
+          print: () => printTerminalOutput(id),
+          settings: openSettings,
+        }} />;
+      })()}
       {tabMenu && <div className="tab-context-menu" role="menu" ref={(menu) => { if (menu) { menu.style.left = `${Math.max(8, Math.min(tabMenu.x, window.innerWidth - menu.offsetWidth - 8))}px`; menu.style.top = `${Math.max(8, Math.min(tabMenu.y, window.innerHeight - menu.offsetHeight - 8))}px`; } }} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTabMenu(null); } }}>
         {tabMenu.inTerminal && <>
           <button type="button" role="menuitem" autoFocus disabled={!terminalInstancesRef.current.get(tabMenu.id)?.terminal.hasSelection()} onClick={() => { setTabMenu(null); void copyTerminalSelection(); }}>Copy</button>
           <button type="button" role="menuitem" onClick={() => { const id = tabMenu.id; setTabMenu(null); requestTerminalFocus(id); void handleTerminalPaste(id, nativeTerminalIdsRef.current.get(id) ?? null, readClipboardText, settings.general.confirmMultilinePaste); }}>Paste</button>
         </>}
         <button type="button" role="menuitem" autoFocus={!tabMenu.inTerminal} onClick={() => { closeTerminal(tabMenu.id); setTabMenu(null); }}>Close tab <kbd>{formatShortcut(settings.keyboard.closeTab)}</kbd></button>
-        <button type="button" role="menuitem" disabled={terminalTabs.length < 2} onClick={() => { closeOtherTerminals(tabMenu.id); setTabMenu(null); }}>Close other tabs</button>
+        <button type="button" role="menuitem" disabled={terminalTabs.length < 2} onClick={() => { closeOtherTerminals(tabMenu.id); setTabMenu(null); }}>Close all except this tab</button>
+        <button type="button" role="menuitem" onClick={() => { closeAllTerminals(); setTabMenu(null); }}>Close all tabs</button>
+        <div className="tab-color-row" role="group" aria-label="Set tab color"><span>Tab color</span>
+          {([["var(--coral)", "Red"], ["var(--warn)", "Amber"], ["var(--mint)", "Green"], ["var(--g1)", "Blue"], ["var(--g2)", "Violet"]] as const).map(([hue, name]) => <button key={name} type="button" className="tab-color-swatch" title={name} aria-label={name} style={{ background: hue }} onClick={() => { const id = tabMenu.id; setTabColors((current) => ({ ...current, [id]: hue })); setTabMenu(null); }} />)}
+          <button type="button" className="tab-color-swatch none" title="Default color" aria-label="Default color" onClick={() => { const id = tabMenu.id; setTabColors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id))); setTabMenu(null); }}><X size={10} /></button>
+        </div>
+        <button type="button" role="menuitem" onClick={() => { togglePinTab(tabMenu.id); setTabMenu(null); }}>{pinnedTabs.includes(tabMenu.id) ? "Unpin this tab" : "Pin this tab"}</button>
+        <button type="button" role="menuitem" onClick={() => { void toggleWindowFullscreen(); setTabMenu(null); }}>Fullscreen on / off</button>
         <button type="button" role="menuitem" onClick={() => { const id = tabMenu.id; setTabMenu(null); void renameTerminal(id); }}>Rename tab… <kbd>{formatShortcut("Mod+Shift+R")}</kbd></button>
         {IS_TAURI && terminalInstancesRef.current.has(tabMenu.id) && <button type="button" role="menuitem" onClick={() => { const id = tabMenu.id; setTabMenu(null); void saveTerminalOutput(id); }}>Save terminal output…</button>}
+        {terminalInstancesRef.current.has(tabMenu.id) && <button type="button" role="menuitem" onClick={() => { const id = tabMenu.id; setTabMenu(null); printTerminalOutput(id); }}>Print terminal output…</button>}
+        <button type="button" role="menuitem" onClick={() => { adjustTerminalFontSize("increase"); setTabMenu(null); }}>Increase font size</button>
+        <button type="button" role="menuitem" onClick={() => { adjustTerminalFontSize("decrease"); setTabMenu(null); }}>Decrease font size</button>
         <button type="button" role="menuitem" disabled={terminalTabs[0]?.id === tabMenu.id} onClick={() => { moveTerminal(tabMenu.id, -1); setTabMenu(null); }}>Move tab left <kbd>{formatShortcut("Ctrl+Shift+PageUp")}</kbd></button>
         <button type="button" role="menuitem" disabled={terminalTabs[terminalTabs.length - 1]?.id === tabMenu.id} onClick={() => { moveTerminal(tabMenu.id, 1); setTabMenu(null); }}>Move tab right <kbd>{formatShortcut("Ctrl+Shift+PageDown")}</kbd></button>
         <button type="button" role="menuitem" onClick={() => { reconnectTerminal(tabMenu.id); setTabMenu(null); }}>Reconnect / restart</button>
-        {terminalTabs.some((terminal) => terminal.id === tabMenu.id && terminal.remoteProtocol === "ssh" && terminal.remoteSessionId && terminal.reopen?.kind === "ssh") && <button type="button" role="menuitem" onClick={() => { openSharedShell(tabMenu.id); setTabMenu(null); }}>New shell on this connection</button>}
+        <button type="button" role="menuitem" onClick={() => { duplicateTerminal(tabMenu.id); setTabMenu(null); }}>Duplicate</button>
+        {IS_TAURI && (detachedTabs.includes(tabMenu.id)
+          ? <button type="button" role="menuitem" onClick={() => { reattachTab(tabMenu.id); setTabMenu(null); }}>Reattach this tab</button>
+          : <button type="button" role="menuitem" disabled={!nativeTerminalIdsRef.current.get(tabMenu.id)} onClick={() => { const id = tabMenu.id; setTabMenu(null); void detachTab(id); }}>Move tab to a new window</button>)}
         <button type="button" role="menuitem" disabled={closedTabs.length === 0} onClick={() => { reopenClosedTerminal(); setTabMenu(null); }}>Reopen closed tab <kbd>{formatShortcut("Mod+Shift+T")}</kbd></button>
         <button type="button" role="menuitemcheckbox" aria-checked={restoreTabs} onClick={() => { const next = !restoreTabs; setRestoreTabs(next); writeUiPref("restoreTabs", next ? "1" : "0"); setTabMenu(null); }}>{restoreTabs ? <Check size={13} /> : <span className="menu-check-spacer" />} Restore tabs on next launch</button>
       </div>}
@@ -5078,8 +5827,10 @@ function groupSessionsByFolder(sessions: SessionListItem[]): Array<[string, Sess
   return [...groups.entries()].sort(([first], [second]) => first.localeCompare(second));
 }
 
+type RemoteEditorDoc = { id: string; sessionId: string; document: RemoteTextDocument; stillConnected: () => boolean };
 type VirtualItem = { key: string; height: number; depth: number; node: ReactNode };
 const FOLDER_ITEM_HEIGHT = 28;
+const TREE_INDENT_PX = 16;
 const SESSION_ITEM_HEIGHT = 30;
 const VIRTUAL_OVERSCAN_PX = 600;
 
@@ -5110,7 +5861,7 @@ function VirtualRows({ items }: { items: VirtualItem[] }) {
   const start = firstVisible(view.top - VIRTUAL_OVERSCAN_PX);
   const end = Math.min(items.length, firstVisible(view.top + view.height + VIRTUAL_OVERSCAN_PX) + 1);
   return <div ref={hostRef} className="virtual-rows" style={{ height: offsets[items.length] }}>
-    {items.slice(start, end).map((item, index) => <div key={item.key} className="virtual-row" style={{ top: offsets[start + index], height: item.height, paddingLeft: item.depth * 10 }}>{item.node}</div>)}
+    {items.slice(start, end).map((item, index) => <div key={item.key} className="virtual-row" style={{ top: offsets[start + index], height: item.height, paddingLeft: item.depth * TREE_INDENT_PX }}>{item.node}</div>)}
   </div>;
 }
 
@@ -5220,9 +5971,70 @@ function SessionBatchEditor({ sessions, onClose, onSave }: {
   </Modal>;
 }
 
-function SessionRow({ name, detail, type, active, favorite, accent = "default", onSelect, onEdit, onDelete, onToggleFavorite }: SessionListItem & { accent?: SessionAccent; onSelect: () => void; onEdit?: () => void; onDelete?: () => void; onToggleFavorite: () => void }) {
+function SessionRow({ name, detail, type, active, favorite, accent = "default", onMenu, onSelect, onSftp, onEdit, onDuplicate, onDelete, onToggleFavorite }: SessionListItem & { accent?: SessionAccent; onMenu?: (event: ReactMouseEvent) => void; onSelect: () => void; onSftp?: () => void; onEdit?: () => void; onDuplicate?: () => void; onDelete?: () => void; onToggleFavorite: () => void }) {
   const { hue, label } = sessionAccentOptions[accent];
-  return <div className={`session-row ${active ? "active" : ""}`} style={hue ? { "--session-accent": hue } as CSSProperties : undefined} title={hue ? `${name} · ${detail} · ${label}` : `${name} · ${detail}`}><button className="session-row-main" onClick={onSelect}><span className={`session-icon ${type === "LOCAL" ? "local" : "remote"}`}>{type === "LOCAL" ? <TerminalIcon size={14} /> : <Server size={14} />}</span><span className="session-copy"><strong>{name}</strong><small>{detail}</small></span>{type !== "SSH" && type !== "LOCAL" && <span className="session-type">{type}</span>}</button><div className="session-row-actions">{onEdit && <button className="session-action" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit session"><Pencil size={12} /></button>}{onDelete && <button className="session-action danger" onClick={onDelete} aria-label={`Delete ${name}`} title="Delete session"><Trash2 size={12} /></button>}<button className={`session-favorite ${favorite ? "selected" : ""}`} onClick={onToggleFavorite} aria-label={`${favorite ? "Remove" : "Add"} ${name} ${favorite ? "from" : "to"} favorites`} title={favorite ? "Remove from favorites" : "Add to favorites"}><Star size={13} fill={favorite ? "currentColor" : "none"} /></button></div></div>;
+  return <div onContextMenu={onMenu} className={`session-row ${active ? "active" : ""}`} style={hue ? { "--session-accent": hue } as CSSProperties : undefined} title={hue ? `${name} · ${detail} · ${label}` : `${name} · ${detail}`}><button className="session-row-main" onClick={(event) => { if (event.detail === 0) onSelect(); }} onDoubleClick={onSelect}><span className={`session-icon ${type === "LOCAL" ? "local" : type === "WEB" ? "web" : "remote"}`}>{type === "LOCAL" ? <TerminalIcon size={14} /> : type === "WEB" ? <Globe size={14} /> : <Server size={14} />}</span><span className="session-copy"><strong>{name}</strong><small>{detail}</small></span>{type !== "SSH" && type !== "LOCAL" && <span className="session-type">{type}</span>}</button><div className="session-row-actions">{onSftp && <button className="session-action" onClick={onSftp} aria-label={`Open SFTP for ${name}`} title="Connect and open SFTP files"><FolderOpen size={12} /></button>}{onEdit && <button className="session-action" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit session"><Pencil size={12} /></button>}{onDuplicate && <button className="session-action" onClick={onDuplicate} aria-label={`Duplicate ${name}`} title="Duplicate session"><Copy size={12} /></button>}{onDelete && <button className="session-action danger" onClick={onDelete} aria-label={`Delete ${name}`} title="Delete session"><Trash2 size={12} /></button>}<button className={`session-favorite ${favorite ? "selected" : ""}`} onClick={onToggleFavorite} aria-label={`${favorite ? "Remove" : "Add"} ${name} ${favorite ? "from" : "to"} favorites`} title={favorite ? "Remove from favorites" : "Add to favorites"}><Star size={13} fill={favorite ? "currentColor" : "none"} /></button></div></div>;
+}
+
+const MONITOR_BAR_INTERVAL_SECONDS = 4;
+const MONITOR_HISTORY_LENGTH = 40;
+
+function formatRate(bytesPerSecond: number): string {
+  const bits = bytesPerSecond * 8;
+  if (bits >= 1e9) return `${(bits / 1e9).toFixed(2)} Gb/s`;
+  if (bits >= 1e6) return `${(bits / 1e6).toFixed(2)} Mb/s`;
+  return `${(bits / 1e3).toFixed(1)} Kb/s`;
+}
+
+function formatUptime(seconds: number): string {
+  const days = Math.floor(seconds / 86400);
+  return days > 0 ? `${days} days` : `${Math.floor(seconds / 3600)} h`;
+}
+
+function Sparkline({ values }: { values: number[] }) {
+  const width = 70;
+  const height = 18;
+  const step = width / (MONITOR_HISTORY_LENGTH - 1);
+  const offset = (MONITOR_HISTORY_LENGTH - values.length) * step;
+  const points = values.map((value, index) => `${(offset + index * step).toFixed(1)},${(height - (Math.max(0, Math.min(100, value)) / 100) * (height - 1)).toFixed(1)}`).join(" ");
+  return <svg className="sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+    {values.length > 1 && <polyline points={points} fill="none" stroke="currentColor" strokeWidth="1.2" />}
+  </svg>;
+}
+
+/** MobaXterm-style live strip; every cell shows more detail on hover. */
+function MonitorStrip({ snapshot }: { snapshot: RemoteMonitorSnapshot | null }) {
+  const [history, setHistory] = useState<number[]>([]);
+  useEffect(() => {
+    if (snapshot?.cpuUsedPercent == null) return;
+    const cpu = snapshot.cpuUsedPercent;
+    setHistory((current) => [...current, cpu].slice(-MONITOR_HISTORY_LENGTH));
+  }, [snapshot]);
+  if (!snapshot) return <div className="monitor-strip"><span className="monitor-wait">Collecting remote metrics…</span></div>;
+  const total = snapshot.memoryTotalBytes;
+  const used = total && snapshot.memoryAvailableBytes != null ? total - snapshot.memoryAvailableBytes : null;
+  const disks = snapshot.disks?.length ? snapshot.disks : snapshot.rootDiskUsedPercent != null ? [{ mount: "/", usedPercent: snapshot.rootDiskUsedPercent, totalBytes: snapshot.rootDiskTotalBytes ?? 0, usedBytes: snapshot.rootDiskUsedBytes ?? 0 }] : [];
+  const cell = (key: string, title: string, children: ReactNode) => <span className="monitor-cell" key={key} title={title}>{children}</span>;
+  return <div className="monitor-strip" role="status" aria-label="Remote monitoring">
+    {snapshot.hostname && cell("host", `${snapshot.hostname}\n${snapshot.kernel ?? ""}`, <strong>{snapshot.hostname}</strong>)}
+    {snapshot.cpuUsedPercent != null && cell("cpu", `CPU ${snapshot.cpuUsedPercent}%${snapshot.loadAverage ? `\nLoad average: ${snapshot.loadAverage.map((value) => value.toFixed(2)).join(" ")}` : ""}${snapshot.processCount != null ? `\n${snapshot.processCount} processes` : ""}`, <><span className="monitor-key">CPU</span><span className="monitor-num">{snapshot.cpuUsedPercent}%</span><Sparkline values={history} /></>)}
+    {snapshot.cpuUsedPercent == null && snapshot.loadAverage && cell("load", "Load average (1, 5, 15 min)", <><span className="monitor-key">load</span><span className="monitor-num">{snapshot.loadAverage.map((value) => value.toFixed(2)).join(" ")}</span></>)}
+    {total && used != null && cell("ram", `Memory used ${formatGiB(used)} of ${formatGiB(total)}\nAvailable ${formatGiB(total - used)}`, <><span className="monitor-key">RAM</span><span className="monitor-num">{(used / 1024 ** 3).toFixed(2)} GB / {(total / 1024 ** 3).toFixed(2)} GB</span></>)}
+    {snapshot.networkRxBytesPerSecond != null && cell("net", "Network throughput over all interfaces", <><span className="monitor-down">↓ {formatRate(snapshot.networkRxBytesPerSecond)}</span><span className="monitor-up">↑ {formatRate(snapshot.networkTxBytesPerSecond ?? 0)}</span></>)}
+    {snapshot.uptimeSeconds != null && cell("up", `Uptime ${formatUptime(snapshot.uptimeSeconds)}`, <><span className="monitor-key">⏱</span><span className="monitor-num">{formatUptime(snapshot.uptimeSeconds)}</span></>)}
+    {snapshot.currentUser && cell("user", `Logged in as ${snapshot.currentUser}${snapshot.sessionCount != null ? `\n${snapshot.sessionCount} login session(s) on the host` : ""}`, <span className="monitor-num">{snapshot.currentUser}{snapshot.sessionCount ? ` (x${snapshot.sessionCount})` : ""}</span>)}
+    {disks.map((disk) => cell(`disk-${disk.mount}`, `${disk.mount}: ${disk.usedPercent}% used${disk.totalBytes ? `\n${formatGiB(disk.usedBytes)} of ${formatGiB(disk.totalBytes)}` : ""}`, <span className={`monitor-disk${disk.usedPercent >= 90 ? " monitor-disk-critical" : disk.usedPercent >= 80 ? " monitor-disk-warn" : ""}`}>{disk.mount}: {disk.usedPercent}%</span>))}
+  </div>;
+}
+
+function formatGiB(bytes: number): string {
+  return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+}
+
+function MonitorBarToggle({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+  return <span className={`monitor-bar${on ? " monitor-bar-on" : ""}`}>
+    <label title="Show live CPU, memory, network and disk usage of the remote host"><input type="checkbox" checked={on} onChange={(event) => onChange(event.target.checked)} /> Remote monitoring</label>
+  </span>;
 }
 
 function SftpDock({ panelRef, children }: { panelRef: RefObject<HTMLDivElement | null>; children: ReactNode }) {
@@ -5234,6 +6046,7 @@ function SftpDock({ panelRef, children }: { panelRef: RefObject<HTMLDivElement |
   };
   const persistWidth = () => writeUiPref("sftpDockWidth", String(latestWidth.current));
   return <>
+    <div id="sftp-dock" className="sftp-dock" style={{ width: `${width}%` }} ref={panelRef}>{children}</div>
     <div className="sftp-dock-divider" role="separator" aria-label="Resize file panel" aria-controls="sftp-dock"
       tabIndex={0} aria-orientation="vertical" aria-valuemin={SFTP_DOCK_MIN} aria-valuemax={SFTP_DOCK_MAX} aria-valuenow={width}
       onPointerDown={(event) => {
@@ -5242,22 +6055,51 @@ function SftpDock({ panelRef, children }: { panelRef: RefObject<HTMLDivElement |
       onPointerMove={(event) => {
         if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
         const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
-        if (bounds?.width) resize((bounds.right - event.clientX) * 100 / bounds.width);
+        if (bounds?.width) resize((event.clientX - bounds.left) * 100 / bounds.width);
       }}
       onLostPointerCapture={persistWidth}
       onDoubleClick={() => { resize(SFTP_DOCK_DEFAULT); persistWidth(); }}
       onKeyDown={(event) => {
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.preventDefault();
-        resize(width + (event.key === "ArrowLeft" ? 4 : -4));
+        resize(width + (event.key === "ArrowLeft" ? -4 : 4));
         persistWidth();
       }}
     />
-    <div id="sftp-dock" className="sftp-dock" style={{ width: `${width}%` }} ref={panelRef}>{children}</div>
   </>;
 }
 
-function RemoteFilesView({ docked, entries, path, status, error, localDropActive, transfers, onSwitchView, onNavigate, onDownload, onUpload, onCreateDirectory, onRename, onDelete, onSetPermissions, onCopyPath, onEdit, onCancelTransfer, onRetryTransfer }: {
+/** MobaXterm-style one-line SFTP errors ("SFTP error #3: Permission denied"). */
+function conciseSftpError(message: string): string {
+  if (message.includes("denied file access")) return "SFTP error #3: Permission denied";
+  if (message.includes("could not find the path")) return "SFTP error #2: No such file or directory";
+  if (message.includes("connection was lost")) return "SFTP error: connection lost, reconnect SSH";
+  return message.replace(/^invalid SSH request:\s*/, "");
+}
+
+function RemotePathBar({ path, disabled, parentDisabled, showLabel, onNavigate }: { path: string; disabled: boolean; parentDisabled: boolean; showLabel: boolean; onNavigate: (path: string) => void }) {
+  const [draft, setDraft] = useState(path);
+  useEffect(() => setDraft(path), [path]);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    const target = draft.trim();
+    if (target) onNavigate(target);
+  };
+  return <form className="remote-path-bar" onSubmit={submit}>
+    {showLabel && <span className="eyebrow">SFTP</span>}
+    <button type="button" className="remote-path-up" aria-label="Parent directory" title="Parent directory" disabled={parentDisabled} onClick={() => onNavigate(remoteParentPath(path))}><ArrowUp size={14} /></button>
+    <input className="remote-path-input" aria-label="Remote path" title="Type a path and press Enter" spellCheck={false} value={draft} disabled={disabled}
+      onChange={(event) => setDraft(event.target.value)} onFocus={(event) => event.currentTarget.select()} onKeyDown={(event) => { if (event.key === "Escape") setDraft(path); }} />
+  </form>;
+}
+
+function FileTypeIcon({ name }: { name: string }) {
+  const badge = fileBadge(name);
+  if (!badge) return <FileText size={15} />;
+  return <span className="file-badge" style={{ background: badge.color }} aria-hidden="true">{badge.label}</span>;
+}
+
+function RemoteFilesView({ docked, entries, path, status, error, localDropActive, transfers, onSwitchView, onNavigate, onDownload, onUpload, onCreateDirectory, onRename, onDelete, onSetPermissions, onCopyPath, onEdit, onOpenExternal, onCancelTransfer, onRetryTransfer }: {
   docked: boolean;
   entries: RemoteEntry[];
   path: string;
@@ -5275,6 +6117,7 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
   onSetPermissions: (entry: RemoteEntry) => void;
   onCopyPath: (entry: RemoteEntry) => void;
   onEdit: (entry: RemoteEntry, encoding: RemoteTextDocument["encoding"]) => void;
+  onOpenExternal: (entry: RemoteEntry, chooser: boolean) => void;
   onCancelTransfer: (transferId: string) => void;
   onRetryTransfer: (transfer: SshTransferEvent) => void;
 }) {
@@ -5282,6 +6125,19 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
   const [openEncoding, setOpenEncoding] = useState<RemoteTextDocument["encoding"]>("utf-8");
   const [sort, setSort] = useState<RemoteFileSort>("name");
   const [showHidden, setShowHidden] = useState(!docked);
+  const [fileMenu, setFileMenu] = useState<{ entry: RemoteEntry; x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!fileMenu) return;
+    const close = () => setFileMenu(null);
+    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") close(); };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("click", close); window.removeEventListener("keydown", onKey); };
+  }, [fileMenu]);
+  const openEntry = (entry: RemoteEntry) => {
+    if (entry.isDirectory) onNavigate(entry.path);
+    else if (entry.isRegular) { if (opensAsText(entry.name)) onEdit(entry, openEncoding); else onOpenExternal(entry, false); }
+  };
   const parentPath = remoteParentPath(path);
   const visibleEntries = useMemo(() => entries
     .filter((entry) => showHidden || !entry.name.startsWith("."))
@@ -5298,7 +6154,7 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
     }), [entries, showHidden, sort]);
   return <section className={`remote-files${docked ? " remote-files-docked" : ""}`} aria-label="Remote files">
       <div className="remote-files-toolbar">
-      <div>{!docked && <span className="eyebrow">SFTP</span>}<strong title={path}>{docked && path === "." ? "Home folder" : path}</strong></div>
+      <RemotePathBar path={path} disabled={status === "idle"} parentDisabled={status === "idle" || status === "loading"} onNavigate={onNavigate} showLabel={!docked} />
       <div className="remote-files-toolbar-actions">
         <button className="outline-button" aria-label={docked ? "Expand files" : "Open terminal"} title={docked ? "Expand files" : "Open terminal"} onClick={onSwitchView}>{docked ? <Maximize2 size={14} /> : <TerminalIcon size={14} />}<span>{docked ? "Expand files" : "Open terminal"}</span></button>
         {!docked && <>
@@ -5318,49 +6174,91 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
     {error && <div className="remote-files-error" role="alert"><CircleX size={14} /><span>{error}</span></div>}
     <div className="remote-files-list">
       <div className="remote-file-row parent"><button className="remote-file-main" aria-label="Parent directory" title="Parent directory" onClick={() => onNavigate(parentPath)} disabled={status !== "ready"}><span className="remote-file-icon"><Folder size={15} /></span><span>..</span><small>parent directory</small></button></div>
-      {visibleEntries.map((entry) => <div className={`remote-file-row ${entry.isDirectory ? "directory" : ""}`} key={entry.path}>
-        <button className="remote-file-main" onClick={() => entry.isDirectory ? onNavigate(entry.path) : undefined} onDoubleClick={() => entry.isRegular && onEdit(entry, openEncoding)} aria-label={entry.isDirectory ? `Open ${entry.name}` : entry.name} title={entry.isRegular ? `${entry.name} · double-click to edit` : entry.name}>
-          <span className="remote-file-icon">{entry.isDirectory ? <Folder size={15} /> : <FileText size={15} />}</span><span>{entry.name}</span><small>{docked ? (entry.isRegular && entry.size != null ? formatBytes(entry.size) : "") : remoteEntryDetails(entry)}</small>
+      {visibleEntries.map((entry) => <div className={`remote-file-row ${entry.isDirectory ? "directory" : ""}`} key={entry.path} onContextMenu={(event) => { event.preventDefault(); setFileMenu({ entry, x: event.clientX, y: event.clientY }); }}>
+        <button className="remote-file-main" onClick={() => entry.isDirectory ? onNavigate(entry.path) : undefined} onDoubleClick={() => !entry.isDirectory && openEntry(entry)} aria-label={entry.isDirectory ? `Open ${entry.name}` : entry.name} title={entry.isRegular ? `${entry.name} · double-click to ${opensAsText(entry.name) ? "edit" : "open with the default program"}` : entry.name}>
+          <span className="remote-file-icon">{entry.isDirectory ? <Folder size={15} /> : <FileTypeIcon name={entry.name} />}</span><span>{entry.name}</span><small>{docked ? (entry.isRegular && entry.size != null ? formatBytes(entry.size) : "") : remoteEntryDetails(entry)}</small>
         </button>
         <button className="remote-file-action" onClick={() => onDownload(entry, entry.isDirectory ? "sftp" : transferProtocol)} title={`${entry.isDirectory ? "Download directory" : "Download"} ${entry.name}`} aria-label={`${entry.isDirectory ? "Download directory" : "Download"} ${entry.name}`}><Download size={14} /></button>
-        {entry.isRegular && <button className="remote-file-action" onClick={() => onEdit(entry, openEncoding)} title={`Edit ${entry.name} as ${openEncoding}`} aria-label={`Edit ${entry.name}`}><Pencil size={14} /></button>}
+        {entry.isRegular && <button className="remote-file-action" onClick={() => onEdit(entry, openEncoding)} title={`Edit ${entry.name} as ${openEncoding}`} aria-label={`Edit ${entry.name}`}><SquarePen size={14} /></button>}
         {!docked && <>
         <button className="remote-file-action" onClick={() => onCopyPath(entry)} title={`Copy path for ${entry.name}`} aria-label={`Copy path for ${entry.name}`}><Copy size={14} /></button>
         <button className="remote-file-action" onClick={() => onSetPermissions(entry)} title={`Change permissions for ${entry.name}`} aria-label={`Change permissions for ${entry.name}`}><Settings2 size={14} /></button>
-        <button className="remote-file-action" onClick={() => onRename(entry)} title={`Rename ${entry.name}`} aria-label={`Rename ${entry.name}`}><Pencil size={14} /></button>
+        <button className="remote-file-action" onClick={() => onRename(entry)} title={`Rename ${entry.name}`} aria-label={`Rename ${entry.name}`}><TextCursorInput size={14} /></button>
         <button className="remote-file-action danger" onClick={() => onDelete(entry)} title={`Delete ${entry.name}`} aria-label={`Delete ${entry.name}`}><Trash2 size={14} /></button>
         </>}
       </div>)}
       {status === "ready" && entries.length === 0 && <div className="remote-files-empty">This directory is empty.</div>}
     </div>
+    {fileMenu && <div className="tab-context-menu" role="menu" ref={(menu) => { if (menu) { menu.style.left = `${Math.max(8, Math.min(fileMenu.x, window.innerWidth - menu.offsetWidth - 8))}px`; menu.style.top = `${Math.max(8, Math.min(fileMenu.y, window.innerHeight - menu.offsetHeight - 8))}px`; } }} onClick={(event) => event.stopPropagation()}>
+      {(() => {
+        const entry = fileMenu.entry;
+        const item = (label: string, run: () => void, disabled = false, danger = false) => <button type="button" role="menuitem" className={danger ? "danger" : undefined} disabled={disabled} onClick={() => { setFileMenu(null); run(); }}>{label}</button>;
+        return <>
+          {item("Open", () => openEntry(entry))}
+          {item("Open with default text editor", () => onEdit(entry, openEncoding), !entry.isRegular)}
+          {item("Open with…", () => onOpenExternal(entry, true), !entry.isRegular)}
+          {item("Open with default program", () => onOpenExternal(entry, false), !entry.isRegular)}
+          {item("Download", () => onDownload(entry, entry.isDirectory ? "sftp" : transferProtocol))}
+          {item("Delete", () => onDelete(entry), false, true)}
+          {item("Rename", () => onRename(entry))}
+          {item("Copy file path", () => onCopyPath(entry))}
+          {item("Permissions…", () => onSetPermissions(entry))}
+        </>;
+      })()}
+    </div>}
     {transfers.length > 0 && <TransferPanel transfers={transfers} onCancelTransfer={onCancelTransfer} onRetryTransfer={onRetryTransfer} />}
     {!docked && <div className="remote-files-note">SFTP is the default and supports bounded recursive transfers. SCP is available for single-file compatibility transfers; directories always use SFTP. Individual files commit from temporary local or remote paths, and cancellation never presents a partial local file as complete.</div>}
   </section>;
 }
 
-function RemoteEditorModal({ document, quitBlocked, onClose, onReload, onSave, onSaveAs }: { document: RemoteTextDocument; quitBlocked: boolean; onClose: () => Promise<void>; onReload: (dirty: boolean) => Promise<RemoteTextDocument | null>; onSave: (content: string, encoding: RemoteTextDocument["encoding"]) => Promise<void>; onSaveAs: (path: string, content: string, encoding: RemoteTextDocument["encoding"], overwrite: boolean) => Promise<void> }) {
+function RemoteEditorPane({ docId, active, onDirtyChange, document, quitBlocked, onClose, onReload, onSave, onSaveAs }: { docId: string; active: boolean; onDirtyChange: (id: string, dirty: boolean) => void; document: RemoteTextDocument; quitBlocked: boolean; onClose: () => Promise<void>; onReload: (dirty: boolean) => Promise<RemoteTextDocument | null>; onSave: (content: string, encoding: RemoteTextDocument["encoding"]) => Promise<void>; onSaveAs: (path: string, content: string, encoding: RemoteTextDocument["encoding"], overwrite: boolean) => Promise<void> }) {
   const highlightRef = useRef<HTMLPreElement>(null);
+  const gutterRef = useRef<HTMLPreElement>(null);
   const editorInputRef = useRef<HTMLTextAreaElement>(null);
   const [content, setContent] = useState(document.content);
   const [encoding, setEncoding] = useState<RemoteTextDocument["encoding"]>(document.encoding);
   const [searchQuery, setSearchQuery] = useState("");
   const [replacement, setReplacement] = useState("");
   const [matchCase, setMatchCase] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
+  const [wrap, setWrap] = useState(false);
+  const [showWhitespace, setShowWhitespace] = useState(false);
+  const [languageChoice, setLanguageChoice] = useState<RemoteEditorLanguage | "auto">("auto");
+  const [gotoLine, setGotoLine] = useState("");
+  const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localDraftSaved, setLocalDraftSaved] = useState(false);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  const gotoInputRef = useRef<HTMLInputElement>(null);
   const dirty = content !== document.content || encoding !== document.encoding;
   const editorText = content.replace(/\r\n?/g, "\n");
   const lineCount = editorText.split("\n").length;
-  const matchCount = countTextMatches(content, searchQuery, matchCase);
-  const language = remoteEditorLanguage(document.path);
+  const lineNumbers = useMemo(() => Array.from({ length: lineCount }, (_, index) => index + 1).join("\n"), [lineCount]);
+  const findOptions = useMemo(() => ({ matchCase, regex: useRegex }), [matchCase, useRegex]);
+  const find = useMemo(() => findMatches(editorText, searchQuery, findOptions), [editorText, searchQuery, findOptions]);
+  const matchCount = find.matches.length;
+  const language = languageChoice === "auto" ? remoteEditorLanguage(document.path) : languageChoice;
+  const lineEnding = detectLineEnding(content);
+  const highlightedHtml = useMemo(() => {
+    const html = highlightRemoteCode(editorText, language);
+    return showWhitespace ? markWhitespace(html) : html;
+  }, [editorText, language, showWhitespace]);
+
+  useEffect(() => {
+    onDirtyChange(docId, dirty);
+  }, [dirty, docId, onDirtyChange]);
+  useEffect(() => () => onDirtyChange(docId, false), [docId, onDirtyChange]);
 
   useLayoutEffect(() => {
     const input = editorInputRef.current;
-    if (!busy && input?.closest("dialog[open]") && globalThis.document.activeElement === globalThis.document.body) {
+    const focused = globalThis.document.activeElement;
+    const focusIsFree = focused === globalThis.document.body || Boolean(focused?.closest(".remote-editor-tabs"));
+    if (active && !busy && input?.closest("dialog[open]") && focusIsFree) {
       input.focus({ preventScroll: true });
     }
-  }, [busy]);
+  }, [active, busy]);
 
   const close = async () => {
     if (busy) return;
@@ -5405,11 +6303,126 @@ function RemoteEditorModal({ document, quitBlocked, onClose, onReload, onSave, o
     }
   };
 
-  const replaceAll = () => {
-    if (!searchQuery) return;
-    setContent((current) => replaceTextMatches(current, searchQuery, replacement, matchCase));
+  const commitText = (nextText: string) => {
+    setContent((current) => applyRemoteEditorInput(current, nextText, document.content));
     setLocalDraftSaved(false);
   };
+
+  const selectRange = (text: string, start: number, end: number) => {
+    const input = editorInputRef.current;
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(start, end);
+    if (wrap) return;
+    const lineHeight = Number.parseFloat(getComputedStyle(input).lineHeight) || 20;
+    const top = (lineOfOffset(text, start) - 1) * lineHeight;
+    if (top < input.scrollTop || top > input.scrollTop + input.clientHeight - lineHeight * 2) {
+      input.scrollTop = Math.max(0, top - input.clientHeight / 2);
+    }
+  };
+
+  const selectLater = (text: string, start: number, end: number) => {
+    window.requestAnimationFrame(() => selectRange(text, start, end));
+  };
+
+  const stepMatch = (direction: 1 | -1) => {
+    const input = editorInputRef.current;
+    const index = direction === 1
+      ? nextMatchIndex(find.matches, input?.selectionEnd ?? 0)
+      : previousMatchIndex(find.matches, input?.selectionStart ?? 0);
+    const match = find.matches[index];
+    if (match) selectRange(editorText, match.start, match.end);
+  };
+
+  const replaceAll = () => {
+    if (!searchQuery || matchCount === 0) return;
+    commitText(replaceMatches(editorText, searchQuery, replacement, findOptions));
+  };
+
+  const replaceCurrent = () => {
+    const input = editorInputRef.current;
+    const index = find.matches.findIndex((match) => match.start === input?.selectionStart && match.end === input?.selectionEnd);
+    if (index === -1) {
+      stepMatch(1);
+      return;
+    }
+    const nextText = replaceMatches(editorText, searchQuery, replacement, findOptions, index);
+    commitText(nextText);
+    const resume = find.matches[index].end + (nextText.length - editorText.length);
+    const following = findMatches(nextText, searchQuery, findOptions).matches;
+    const target = following[nextMatchIndex(following, resume)];
+    if (target) selectLater(nextText, target.start, target.end);
+  };
+
+  const goToLine = () => {
+    const line = Number.parseInt(gotoLine, 10);
+    if (!Number.isFinite(line) || line < 1) return;
+    const start = lineStartOffset(editorText, Math.min(line, lineCount));
+    selectRange(editorText, start, start);
+  };
+
+  const applyFormat = (unit: "lines" | "exact", transform: (region: string) => string) => {
+    const input = editorInputRef.current;
+    const selection = { start: input?.selectionStart ?? 0, end: input?.selectionEnd ?? 0 };
+    const result = transformRegion(editorText, selection, unit, transform);
+    if (result.text === editorText) return;
+    commitText(result.text);
+    const hadSelection = selection.end > selection.start;
+    selectLater(result.text, hadSelection ? result.selection.start : selection.start, hadSelection ? result.selection.end : selection.start);
+  };
+
+  const setEnding = (to: LineEnding) => {
+    setContent((current) => convertLineEnding(current, to));
+    setLocalDraftSaved(false);
+  };
+
+  const updateCursor = (input: HTMLTextAreaElement) => {
+    const offset = input.selectionStart;
+    const line = lineOfOffset(editorText, offset);
+    setCursor({ line, column: offset - lineStartOffset(editorText, line) + 1 });
+  };
+
+  const focusWithSelection = (input: HTMLInputElement | null, seed: boolean) => {
+    if (!input) return;
+    const selected = editorInputRef.current ? editorText.slice(editorInputRef.current.selectionStart, editorInputRef.current.selectionEnd) : "";
+    if (seed && selected && !selected.includes("\n") && selected.length <= 200) setSearchQuery(selected);
+    input.focus();
+    input.select();
+  };
+
+  const handleShortcut = (event: ReactKeyboardEvent<HTMLElement>) => {
+    const command = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (command && key === "f") { event.preventDefault(); focusWithSelection(findInputRef.current, true); }
+    else if (command && key === "h") { event.preventDefault(); focusWithSelection(replaceInputRef.current, false); }
+    else if (command && key === "g") { event.preventDefault(); focusWithSelection(gotoInputRef.current, false); }
+    else if (command && key === "s" && !event.shiftKey) { event.preventDefault(); void save(); }
+    else if (event.key === "F3") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
+  };
+
+  const syntaxEntries: EditorMenuEntry[] = ([["auto", "Auto-detect"], ["plain", "Plain text"], ["shell", "Shell"], ["json", "JSON"], ["yaml", "YAML"], ["ini", "INI / config"]] as const)
+    .map(([value, label]) => ({ label, checked: languageChoice === value, onSelect: () => setLanguageChoice(value) }));
+  const viewEntries: EditorMenuEntry[] = [
+    { label: "Word wrap", checked: wrap, onSelect: () => setWrap((current) => !current) },
+    { label: "Show spaces, tabs and line ends", checked: showWhitespace, onSelect: () => setShowWhitespace((current) => !current) },
+  ];
+  const endingEntries: EditorMenuEntry[] = ([["crlf", "Windows (CRLF)"], ["lf", "Unix (LF)"], ["cr", "Classic Mac (CR)"]] as const)
+    .map(([value, label]) => ({ label, checked: lineEnding === value, onSelect: () => setEnding(value) }));
+  const formatEntries: EditorMenuEntry[] = [
+    { label: "Indent", onSelect: () => applyFormat("lines", (region) => indentLines(region, "  ")) },
+    { label: "Outdent", onSelect: () => applyFormat("lines", (region) => outdentLines(region, 2)) },
+    "separator",
+    { label: "Tabs to spaces", onSelect: () => applyFormat("lines", (region) => tabsToSpaces(region, 4)) },
+    { label: "Leading spaces to tabs", onSelect: () => applyFormat("lines", (region) => leadingSpacesToTabs(region, 4)) },
+    { label: "Trim trailing whitespace", onSelect: () => applyFormat("lines", trimTrailingWhitespace) },
+    "separator",
+    { label: "UPPERCASE", onSelect: () => applyFormat("exact", (region) => changeCase(region, "upper")) },
+    { label: "lowercase", onSelect: () => applyFormat("exact", (region) => changeCase(region, "lower")) },
+    "separator",
+    { label: "Sort lines A → Z", onSelect: () => applyFormat("lines", (region) => sortLines(region, false)) },
+    { label: "Sort lines Z → A", onSelect: () => applyFormat("lines", (region) => sortLines(region, true)) },
+    { label: "Remove duplicate lines", onSelect: () => applyFormat("lines", uniqueLines) },
+  ];
 
   const saveAs = async () => {
     const target = await promptText("Remote target path", document.path);
@@ -5447,21 +6460,111 @@ function RemoteEditorModal({ document, quitBlocked, onClose, onReload, onSave, o
     if (!highlightRef.current) return;
     highlightRef.current.scrollTop = event.currentTarget.scrollTop;
     highlightRef.current.scrollLeft = event.currentTarget.scrollLeft;
+    if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
   };
 
-  return <Modal label={`Edit ${document.path}`} onClose={close}><section className="remote-editor-modal">
+  return <section className="remote-editor-modal" onKeyDown={handleShortcut}>
     <div className="session-editor-heading"><div><h2>{document.path.split("/").pop()}</h2><p title={document.revision}>{document.path} · {formatBytes(document.size)}</p></div><button type="button" className="icon-button" aria-label="Close remote editor" onClick={close} disabled={busy}><X size={17} /></button></div>
-    <div className="remote-editor-toolbar"><div className="remote-editor-search"><input value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Find" aria-label="Find in remote file" /><input value={replacement} onChange={(event) => setReplacement(event.target.value)} placeholder="Replace with" aria-label="Replacement text" /><label className="remote-editor-case"><input type="checkbox" aria-label="Match case" checked={matchCase} onChange={(event) => setMatchCase(event.target.checked)} /> Aa</label><button type="button" className="outline-button" onClick={replaceAll} disabled={!searchQuery || matchCount === 0 || busy}>Replace all</button>{searchQuery && <span>{matchCount.toLocaleString()} match{matchCount === 1 ? "" : "es"}</span>}</div><div className="remote-editor-meta"><label>Save encoding<select value={encoding} onChange={(event) => setEncoding(event.target.value as RemoteTextDocument["encoding"])} aria-label="Remote file save encoding" disabled={busy}><option value="utf-8">UTF-8</option><option value="windows-1252">Windows-1252</option></select></label><span>{lineCount.toLocaleString()} lines</span><span className={dirty ? "remote-editor-dirty" : ""}>{dirty ? "Unsaved changes" : "No local changes"}</span></div></div>
+    <div className="remote-editor-menubar"><EditorMenu label="View" entries={viewEntries} /><EditorMenu label="Format" entries={formatEntries} /><EditorMenu label="Line endings" entries={endingEntries} /><EditorMenu label="Syntax" entries={syntaxEntries} /><label className="remote-editor-goto">Go to line<input ref={gotoInputRef} inputMode="numeric" value={gotoLine} onChange={(event) => setGotoLine(event.target.value.replace(/\D/g, ""))} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); goToLine(); } }} aria-label="Go to line" placeholder="Ctrl+G" /></label><span className="remote-editor-menubar-note">Format applies to the selection, or the whole file</span></div>
+    <div className="remote-editor-toolbar"><div className="remote-editor-search"><input ref={findInputRef} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); } }} placeholder="Find (Ctrl+F)" aria-label="Find in remote file" /><input ref={replaceInputRef} value={replacement} onChange={(event) => setReplacement(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); replaceCurrent(); } }} placeholder="Replace with (Ctrl+H)" aria-label="Replacement text" /><label className="remote-editor-case" title="Match case"><input type="checkbox" aria-label="Match case" checked={matchCase} onChange={(event) => setMatchCase(event.target.checked)} /> Aa</label><label className="remote-editor-case" title="Regular expression"><input type="checkbox" aria-label="Regular expression" checked={useRegex} onChange={(event) => setUseRegex(event.target.checked)} /> .*</label><button type="button" className="outline-button" onClick={() => stepMatch(-1)} disabled={matchCount === 0} aria-label="Previous match" title="Previous match (Shift+F3)">↑</button><button type="button" className="outline-button" onClick={() => stepMatch(1)} disabled={matchCount === 0} aria-label="Next match" title="Next match (F3)">↓</button><button type="button" className="outline-button" onClick={replaceCurrent} disabled={!searchQuery || matchCount === 0 || busy}>Replace</button><button type="button" className="outline-button" onClick={replaceAll} disabled={!searchQuery || matchCount === 0 || busy}>Replace all</button>{find.error ? <span className="remote-editor-find-error" role="alert">Invalid pattern</span> : searchQuery && <span>{matchCount.toLocaleString()} match{matchCount === 1 ? "" : "es"}</span>}</div><div className="remote-editor-meta"><label>Save encoding<select value={encoding} onChange={(event) => setEncoding(event.target.value as RemoteTextDocument["encoding"])} aria-label="Remote file save encoding" disabled={busy}><option value="utf-8">UTF-8</option><option value="windows-1252">Windows-1252</option></select></label><span title="Line ending style">{lineEnding === "none" ? "—" : lineEnding === "mixed" ? "MIXED" : lineEnding.toUpperCase()}</span><span>Ln {cursor.line}, Col {cursor.column}</span><span>{lineCount.toLocaleString()} lines</span><span className={dirty ? "remote-editor-dirty" : ""}>{dirty ? "Unsaved changes" : "No local changes"}</span></div></div>
     {error && <div className="connect-error remote-editor-error" role="alert"><CircleX size={14} /><span>{error.includes("changed since") ? "The remote file changed after it was opened. Reload it before saving to avoid overwriting someone else’s work." : error.includes("target already exists") ? "That remote target already exists. Choose Replace when using Save as if overwriting is intentional." : error}</span></div>}
     {quitBlocked && <div className="remote-editor-save-warning" role="status"><ShieldCheck size={14} /><span>Close this file before quitting. Save any edits you want to keep.</span></div>}
     {document.backupCleanupFailed && <div className="remote-editor-save-warning" role="status"><ShieldCheck size={14} /><span>{remoteEditorSaveNotice(document.path, true)}</span></div>}
     {localDraftSaved && <div className="workspace-notice remote-editor-draft-saved" role="status"><CheckCircle2 size={14} /><span>UTF-8 draft saved on this computer.</span></div>}
-    <div className="remote-editor-code-shell">
-      <pre ref={highlightRef} className="remote-editor-highlight" aria-hidden="true" dangerouslySetInnerHTML={{ __html: highlightRemoteCode(editorText, language) }} />
-      <textarea ref={editorInputRef} className="remote-editor-textarea" value={editorText} onChange={({ currentTarget: { value } }) => { setContent((current) => applyRemoteEditorInput(current, value, document.content)); setLocalDraftSaved(false); }} onScroll={syncHighlightScroll} spellCheck={false} autoCapitalize="off" autoCorrect="off" aria-label="Remote file contents" disabled={busy} />
+    <div className={`remote-editor-code-shell${wrap ? " remote-editor-wrap" : ""}`}>
+      <pre ref={gutterRef} className="remote-editor-gutter" aria-hidden="true">{lineNumbers}</pre>
+      <pre ref={highlightRef} className="remote-editor-highlight" aria-hidden="true" dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
+      <textarea ref={editorInputRef} className="remote-editor-textarea" value={editorText} onChange={({ currentTarget: { value } }) => { setContent((current) => applyRemoteEditorInput(current, value, document.content)); setLocalDraftSaved(false); }} onScroll={syncHighlightScroll} onSelect={(event) => updateCursor(event.currentTarget)} spellCheck={false} autoCapitalize="off" autoCorrect="off" aria-label="Remote file contents" disabled={busy} />
     </div>
     <div className="session-editor-footer"><span className="remote-editor-safety"><ShieldCheck size={13} /> Saving checks for changes made by others</span><div><button type="button" className="outline-button" onClick={close} disabled={busy}>Close</button><button type="button" className="outline-button" onClick={() => void reload()} disabled={busy}>Reload from server</button><button type="button" className="outline-button" onClick={() => void saveDraftLocally()} disabled={busy || !dirty}>Save local draft…</button><button type="button" className="outline-button" onClick={() => void saveAs()} disabled={busy}>{busy ? "Working…" : "Save as"}</button><button type="button" className="primary-button" onClick={() => void save()} disabled={busy || !dirty}>{busy ? "Saving…" : "Save remote file"}</button></div></div>
-  </section></Modal>;
+  </section>;
+}
+
+type RemoteEditorWorkspaceProps = {
+  docs: RemoteEditorDoc[];
+  activeId: string;
+  quitBlocked: boolean;
+  onActivate: (id: string) => void;
+  onCloseDoc: (id: string) => Promise<void>;
+  onCloseAll: () => Promise<void>;
+  onOpenPath: (path: string) => Promise<void>;
+  onReload: (id: string, dirty: boolean) => Promise<RemoteTextDocument | null>;
+  onSave: (id: string, content: string, encoding: RemoteTextDocument["encoding"]) => Promise<void>;
+  onSaveAs: (id: string, path: string, content: string, encoding: RemoteTextDocument["encoding"], overwrite: boolean) => Promise<void>;
+};
+
+function RemoteEditorWorkspace({ docs, activeId, quitBlocked, onActivate, onCloseDoc, onCloseAll, onOpenPath, onReload, onSave, onSaveAs }: RemoteEditorWorkspaceProps) {
+  const [dirtyIds, setDirtyIds] = useState<ReadonlySet<string>>(new Set());
+  const [adding, setAdding] = useState(false);
+  const [newPath, setNewPath] = useState("");
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
+
+  const onDirtyChange = useCallback((id: string, dirty: boolean) => {
+    setDirtyIds((current) => {
+      if (current.has(id) === dirty) return current;
+      const next = new Set(current);
+      if (dirty) next.add(id); else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const closeTab = async (doc: RemoteEditorDoc) => {
+    if (dirtyIds.has(doc.id) && !await confirmAction(`Discard unsaved changes in ${doc.document.path.split("/").pop()}?`)) return;
+    await onCloseDoc(doc.id);
+  };
+
+  const closeAll = async () => {
+    const count = docs.filter((doc) => dirtyIds.has(doc.id)).length;
+    if (count > 0 && !await confirmAction(`Discard unsaved changes in ${count} file${count === 1 ? "" : "s"}?`)) return;
+    await onCloseAll();
+  };
+
+  const openTyped = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (opening || !newPath.trim()) return;
+    setOpening(true);
+    setOpenError(null);
+    try {
+      await onOpenPath(newPath);
+      setNewPath("");
+      setAdding(false);
+    } catch (error) {
+      setOpenError(String(error));
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  return <Modal label="Remote file editor" onClose={() => void closeAll()}>
+    <div className="remote-editor-workspace">
+      <div className="remote-editor-tabs" role="tablist" aria-label="Open remote files">
+        {docs.map((doc) => {
+          const name = doc.document.path.split("/").pop() || doc.document.path;
+          return <div key={doc.id} className={`remote-editor-tab${doc.id === activeId ? " active" : ""}`}>
+            <button type="button" role="tab" aria-selected={doc.id === activeId} title={doc.document.path} onClick={() => onActivate(doc.id)}>
+              {name}{dirtyIds.has(doc.id) && <span className="remote-editor-tab-dirty" role="img" aria-label="unsaved changes">●</span>}
+            </button>
+            <button type="button" className="remote-editor-tab-close" aria-label={`Close ${name}`} onClick={() => void closeTab(doc)}><X size={12} /></button>
+          </div>;
+        })}
+        {adding
+          ? <form className="remote-editor-tab-open" onSubmit={(event) => void openTyped(event)}>
+            <input autoFocus value={newPath} onChange={(event) => setNewPath(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setAdding(false); setOpenError(null); } }} placeholder="/path/to/file or name next to this file" aria-label="Remote file to open" disabled={opening} />
+            <button type="submit" className="outline-button" disabled={opening || !newPath.trim()}>Open</button>
+          </form>
+          : <button type="button" className="remote-editor-tab-add" aria-label="Open another remote file" title="Open another file" onClick={() => setAdding(true)}><Plus size={13} /></button>}
+        {openError && <span className="remote-editor-find-error" role="alert">{openError}</span>}
+      </div>
+      {docs.map((doc) => <div key={`${doc.id}:${doc.document.revision}`} className="remote-editor-pane" hidden={doc.id !== activeId}>
+        <RemoteEditorPane docId={doc.id} active={doc.id === activeId} onDirtyChange={onDirtyChange} document={doc.document} quitBlocked={quitBlocked}
+          onClose={() => onCloseDoc(doc.id)}
+          onReload={(dirty) => onReload(doc.id, dirty)}
+          onSave={(content, encoding) => onSave(doc.id, content, encoding)}
+          onSaveAs={(path, content, encoding, overwrite) => onSaveAs(doc.id, path, content, encoding, overwrite)} />
+      </div>)}
+    </div>
+  </Modal>;
 }
 
 function TransferManagerView({ transfers, onCancelTransfer, onRetryTransfer }: { transfers: SshTransferEvent[]; onCancelTransfer: (transferId: string) => void; onRetryTransfer: (transfer: SshTransferEvent) => void }) {
@@ -5799,7 +6902,13 @@ function CommandPalette({ keyboard, onClose, onNewTerminal, onNewShell, onNewWsl
   ].filter((action) => action.label.toLowerCase().includes(query.trim().toLowerCase()));
 
   useEffect(() => setActiveIndex(0), [query]);
-  useEffect(() => document.getElementById(`command-${activeIndex}`)?.scrollIntoView({ block: "nearest" }), [activeIndex]);
+  useEffect(() => {
+    const item = document.getElementById(`command-${activeIndex}`);
+    const list = item?.parentElement;
+    if (!item || !list) return;
+    if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop;
+    else if (item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight;
+  }, [activeIndex]);
 
   const execute = (index: number) => {
     const action = commands[index];
@@ -5824,7 +6933,7 @@ function CommandPalette({ keyboard, onClose, onNewTerminal, onNewShell, onNewWsl
     }
   };
 
-  return <Modal label="Command palette" onClose={onClose}><section className="command-palette"><div className="palette-search"><Search size={17} /><input data-initial-focus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={handleKeyDown} placeholder="Search commands and sessions" aria-label="Search commands and sessions" aria-controls="command-palette-list" aria-activedescendant={commands[activeIndex] ? `command-${activeIndex}` : undefined} /><kbd>ESC</kbd></div><div className="palette-section-label">Actions</div>{commands.length > 0 ? <div id="command-palette-list" role="listbox" aria-label="Available commands">{commands.map((action, index) => { const ActionIcon = action.icon; return <button key={`${index}:${action.label}`} id={`command-${index}`} type="button" role="option" aria-selected={index === activeIndex} className={`palette-item ${index === activeIndex ? "active" : ""}`} onMouseEnter={() => setActiveIndex(index)} onClick={() => execute(index)}><ActionIcon size={16} /><span>{action.label}</span><kbd>{action.hint}</kbd></button>; })}</div> : <div className="palette-empty">No matching commands</div>}<div className="palette-footer"><span>Navigate <b>↑ ↓</b></span><span>Run <b>↵</b></span><span>Close <b>esc</b></span></div></section></Modal>;
+  return <Modal label="Command palette" onClose={onClose}><section className="command-palette"><div className="palette-search"><Search size={17} /><input data-initial-focus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={handleKeyDown} placeholder="Search commands and sessions" aria-label="Search commands and sessions" aria-controls="command-palette-list" aria-activedescendant={commands[activeIndex] ? `command-${activeIndex}` : undefined} /><kbd>ESC</kbd></div><div className="palette-section-label">Actions</div>{commands.length > 0 ? <div id="command-palette-list" className="palette-list" role="listbox" aria-label="Available commands">{commands.map((action, index) => { const ActionIcon = action.icon; return <button key={`${index}:${action.label}`} id={`command-${index}`} type="button" role="option" aria-selected={index === activeIndex} className={`palette-item ${index === activeIndex ? "active" : ""}`} onMouseEnter={() => setActiveIndex(index)} onClick={() => execute(index)}><ActionIcon size={16} /><span>{action.label}</span><kbd>{action.hint}</kbd></button>; })}</div> : <div className="palette-empty">No matching commands</div>}<div className="palette-footer"><span>Navigate <b>↑ ↓</b></span><span>Run <b>↵</b></span><span>Close <b>esc</b></span></div></section></Modal>;
 }
 
 function WslTerminalDialog({ onClose, onSelect }: { onClose: () => void; onSelect: (distribution: string) => void }) {
@@ -6142,6 +7251,9 @@ function SnippetForm({ snippet, isNew, onSave, onDelete, onCopy }: { snippet: Sn
 
 function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, onSave, onDuplicate }: { session: SavedSession; savedAccent: SessionAccent; savedRunWithoutAsking: boolean; onClose: () => void; onSave: (original: SavedSession, session: SavedSession, accent: SessionAccent, runWithoutAsking: boolean) => Promise<void>; onDuplicate: (session: SavedSession) => Promise<string | null> }) {
   const [name, setName] = useState(session.name);
+  const [hostname, setHostname] = useState(session.hostname);
+  const [port, setPort] = useState(String(session.port));
+  const [username, setUsername] = useState(session.username ?? "");
   const [accent, setAccent] = useState(savedAccent);
   const [folder, setFolder] = useState(session.folder ?? "");
   const [tags, setTags] = useState(session.tags.join(", "));
@@ -6157,6 +7269,8 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
   const nativeRdpClipboardAvailable = session.protocol === "RDP" && supportsNativeRdpClipboard();
   const remoteDesktopClipboardAvailable = session.protocol === "VNC" || nativeRdpClipboardAvailable;
   const supportsStartup = isSsh || isLocal;
+  const hasEndpoint = !isLocal && session.protocol !== "SERIAL";
+  const supportsUsername = isSsh || isRemoteDesktop;
   const [desktopDomain, setDesktopDomain] = useState(session.remote_desktop_profile?.domain ?? "");
   const [gatewayEndpoint, setGatewayEndpoint] = useState(session.remote_desktop_profile?.gateway?.endpoint ?? "");
   const [gatewayUsername, setGatewayUsername] = useState(session.remote_desktop_profile?.gateway?.username ?? "");
@@ -6204,6 +7318,11 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
     setSaveError(null);
     const normalizedTags = [...new Set(tags.split(",").map((tag) => tag.trim()).filter(Boolean))];
     let auth = session.auth;
+    const parsedPort = Number(port);
+    if (hasEndpoint && (!hostname.trim() || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
+      setSaveError("Enter a host and a port between 1 and 65535.");
+      return;
+    }
     const parsedServerAliveInterval = serverAliveInterval.trim() ? Number(serverAliveInterval) : null;
     let environment = session.environment ?? [];
     if (supportsStartup || isRemoteDesktop) setAuthError(null);
@@ -6261,6 +7380,9 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
     const updated = {
       ...session,
       name: name.trim(),
+      hostname: hasEndpoint ? hostname.trim() : session.hostname,
+      port: hasEndpoint ? parsedPort : session.port,
+      username: supportsUsername ? username.trim() || null : session.username,
       folder: folder.trim() || null,
       tags: normalizedTags,
       favorite,
@@ -6314,6 +7436,18 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
             Session name
             <input data-initial-focus required value={name} onChange={(event) => setName(event.target.value)} />
           </label>
+          {hasEndpoint && <label>
+            Host / IP
+            <input required value={hostname} onChange={(event) => setHostname(event.target.value)} placeholder="192.168.1.10" />
+          </label>}
+          {hasEndpoint && <label>
+            Port
+            <input required inputMode="numeric" value={port} onChange={(event) => setPort(event.target.value.replace(/\D/g, ""))} />
+          </label>}
+          {supportsUsername && <label>
+            Username
+            <input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="off" />
+          </label>}
           <label>
             Folder
             <input value={folder} onChange={(event) => setFolder(event.target.value)} placeholder="Production" />
@@ -6600,15 +7734,24 @@ function SettingsModal({ settings, terminalAppearance, error, portableVaultStatu
   );
 }
 
-function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onConnectSerial, onConnectRemoteDesktop }: { error: string | null; onClose: () => void; onConnectSsh: (request: SshConnectRequest) => void; onConnectTelnet: (request: TelnetConnectRequest) => void; onConnectSerial: (request: SerialConnectRequest) => void; onConnectRemoteDesktop: (request: RemoteDesktopConnectRequest) => void }) {
+function splitHostQuery(query: string): { username: string; host: string } {
+  const at = query.lastIndexOf("@");
+  return at > 0 ? { username: query.slice(0, at), host: query.slice(at + 1) } : { username: "", host: query };
+}
+
+function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, startOnBrowser = false, onOpenWeb, onClose, onConnectSsh, onConnectTelnet, onConnectSerial, onConnectRemoteDesktop }: { initialHost?: string; error: string | null; allowBrowser?: boolean; startOnBrowser?: boolean; onOpenWeb?: (url: string, title: string) => void; onClose: () => void; onConnectSsh: (request: SshConnectRequest) => void; onConnectTelnet: (request: TelnetConnectRequest) => void; onConnectSerial: (request: SerialConnectRequest) => void; onConnectRemoteDesktop: (request: RemoteDesktopConnectRequest) => void }) {
   const hostInput = useRef<HTMLInputElement>(null);
   const [uri, setUri] = useState("");
   const [uriError, setUriError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [host, setHost] = useState("");
+  const [host, setHost] = useState(() => splitHostQuery(initialHost.trim()).host);
   const [port, setPort] = useState("22");
-  const [username, setUsername] = useState("");
-  const [protocol, setProtocol] = useState<"ssh" | "telnet" | "serial" | DesktopProtocol>("ssh");
+  const [username, setUsername] = useState(() => splitHostQuery(initialHost.trim()).username);
+  const [protocol, setProtocol] = useState<"ssh" | "telnet" | "serial" | "web" | DesktopProtocol>(startOnBrowser && allowBrowser ? "web" : "ssh");
+  const [webUrl, setWebUrl] = useState("");
+  const [webName, setWebName] = useState("");
+  const [webSave, setWebSave] = useState(true);
+  const [webFolder, setWebFolder] = useState("");
   const [method, setMethod] = useState<"agent" | "privateKey" | "password" | "keyboardInteractive" | "keyboardInteractivePrompt">(() => (["agent", "privateKey"] as const).find((value) => value === readUiPref("sshAuthMethod")) ?? "keyboardInteractivePrompt");
   const [keyPath, setKeyPath] = useState("");
   const [passphraseCredentialId, setPassphraseCredentialId] = useState("");
@@ -6694,6 +7837,15 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (protocol === "web") {
+      const url = normalizeWebUrl(webUrl);
+      if (!url) { setValidationError("Enter a valid http:// or https:// address."); return; }
+      const label = webName.trim() || new URL(url).hostname;
+      const cleanFolder = webFolder.trim().replace(/^\/+|\/+$/g, "");
+      if (webSave) addWebBookmark({ id: crypto.randomUUID(), name: label, url, ...(cleanFolder ? { folder: cleanFolder } : {}) });
+      onOpenWeb?.(url, label);
+      return;
+    }
     const targetError = experimentalDesktopTargetError(protocol, host, allowInsecureVnc);
     if (targetError) {
       setValidationError(targetError);
@@ -6804,7 +7956,7 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
         </div>
 
         <div className="quick-connect-form-body">
-          <div className="quick-connect-uri">
+          {protocol !== "web" && <div className="quick-connect-uri">
             <label htmlFor="quick-connect-uri-input">SSH shorthand or connection URI <span className="optional">optional</span></label>
             <div className="quick-connect-uri-row">
               <input id="quick-connect-uri-input" data-initial-focus autoComplete="off" value={uri}
@@ -6819,7 +7971,7 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
             </div>
             <small>Press Enter to fill in the connection. Supported links use ssh://, telnet://, rdp:// or vnc://.</small>
             {uriError && <small className="connect-error-inline" role="alert">{uriError}</small>}
-          </div>
+          </div>}
 
           <div className="quick-connect-grid">
             <label className="quick-connect-wide">
@@ -6827,7 +7979,7 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
               <select
                 value={protocol}
                 onChange={(event) => {
-                  const next = event.target.value as "ssh" | "telnet" | "serial" | DesktopProtocol;
+                  const next = event.target.value as "ssh" | "telnet" | "serial" | "web" | DesktopProtocol;
                   setProtocol(next);
                   setAllowInsecureVnc(false);
                   setPort(next === "ssh" ? "22" : next === "telnet" ? "23" : next === "rdp" ? "3389" : next === "vnc" ? "5900" : "0");
@@ -6839,10 +7991,29 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
                 <option value="rdp">RDP · experimental</option>
                 <option value="vnc">VNC · experimental</option>
                 <option value="serial">Serial device</option>
+                {allowBrowser && <option value="web">Browser · saved web page</option>}
               </select>
             </label>
 
-            {protocol === "serial" ? (
+            {protocol === "web" ? (
+              <>
+                <label className="quick-connect-wide">
+                  Web address
+                  <input autoFocus required value={webUrl} onChange={(event) => { setWebUrl(event.target.value); setValidationError(null); }} placeholder="https://grafana.example.com" />
+                </label>
+                <label className="quick-connect-wide">
+                  Name <span className="optional">optional</span>
+                  <input value={webName} onChange={(event) => setWebName(event.target.value)} placeholder="Grafana" />
+                </label>
+                <label className="quick-connect-wide">
+                  Folder <span className="optional">optional</span>
+                  <input value={webFolder} onChange={(event) => setWebFolder(event.target.value)} placeholder="Unfiled" disabled={!webSave} />
+                </label>
+                <label className="quick-connect-wide quick-connect-check">
+                  <input type="checkbox" checked={webSave} onChange={(event) => setWebSave(event.target.checked)} /> Save as a session in the list
+                </label>
+              </>
+            ) : protocol === "serial" ? (
               <>
                 <label className="quick-connect-wide">
                   Device path
@@ -7103,7 +8274,9 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
         <div className="quick-connect-footer">
           <span>
             <ShieldCheck size={14} />
-            {protocol === "ssh"
+            {protocol === "web"
+              ? "Opens as a tab. The page cannot reach MobaRust or its saved credentials."
+              : protocol === "ssh"
               ? "New servers ask for your approval first."
               : protocol === "telnet"
                 ? "Telnet traffic is plaintext and unauthenticated."
@@ -7117,7 +8290,7 @@ function QuickConnectDialog({ error, onClose, onConnectSsh, onConnectTelnet, onC
             <button type="button" className="outline-button" onClick={onClose}>Cancel</button>
             <button className="primary-button" type="submit">
               <Network size={14} />
-              Connect {protocol === "ssh" ? "SSH" : protocol === "telnet" ? "Telnet" : protocol === "rdp" ? "RDP" : protocol === "vnc" ? "VNC" : "Serial"}
+              {protocol === "web" ? "Open browser" : <>Connect {protocol === "ssh" ? "SSH" : protocol === "telnet" ? "Telnet" : protocol === "rdp" ? "RDP" : protocol === "vnc" ? "VNC" : "Serial"}</>}
             </button>
           </div>
         </div>

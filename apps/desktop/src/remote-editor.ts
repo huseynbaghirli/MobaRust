@@ -83,7 +83,7 @@ export function remoteEditorLanguage(path: string): RemoteEditorLanguage {
   const lower = path.toLowerCase();
   if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return "json";
   if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "yaml";
-  if (lower.endsWith(".ini") || lower.endsWith(".conf") || lower.endsWith(".cfg")) return "ini";
+  if ([".ini", ".conf", ".cfg", ".toml", ".env", ".properties", ".service", ".timer"].some((ext) => lower.endsWith(ext))) return "ini";
   if (lower.endsWith(".sh") || lower.endsWith(".bash") || lower.endsWith(".zsh") || lower.endsWith(".fish") || lower.endsWith("/profile") || lower.endsWith("/rc")) return "shell";
   return "plain";
 }
@@ -97,6 +97,61 @@ function escapeRemoteEditorHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+const span = (kind: string, text: string): string => `<span class="remote-editor-token-${kind}">${text}</span>`;
+const STRING = String.raw`&quot;(?:\\\\|\\&quot;|(?!&quot;)[^\n])*&quot;|&#39;[^\n]*?&#39;`;
+const NUMBER = String.raw`(?<![\w.#-])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.-])`;
+
+/** Strings, literals and numbers inside one already-escaped value. */
+function highlightValue(value: string, literals: string): string {
+  const pattern = new RegExp(`(${STRING})|\\b(${literals})\\b|(${NUMBER})|(&amp;[\\w-]+|\\*[\\w-]+)`, "gi");
+  return value.replace(pattern, (token, text, literal, number) =>
+    text ? span("string", text) : literal ? span("literal", token) : number ? span("number", token) : span("literal", token));
+}
+
+/** Split a trailing `# comment` from a line of escaped text. */
+function splitComment(line: string, marker: RegExp): [string, string] {
+  const match = marker.exec(line);
+  return match ? [line.slice(0, match.index), line.slice(match.index)] : [line, ""];
+}
+
+function highlightJson(escaped: string): string {
+  const pattern = new RegExp(`(${STRING})(\\s*:)?|\\b(true|false|null)\\b|(${NUMBER})`, "g");
+  return escaped.replace(pattern, (token, text, colon, literal, number) => {
+    if (text) return colon ? span("key", text) + colon : span("string", text);
+    if (literal) return span("literal", literal);
+    return number ? span("number", number) : token;
+  });
+}
+
+function highlightYamlLine(line: string): string {
+  if (/^\s*---|^\s*\.\.\.\s*$/.test(line)) return span("literal", line);
+  const [code, comment] = splitComment(line, /(^|\s)#.*$/);
+  const tail = comment ? span("comment", comment) : "";
+  const keyed = /^(\s*(?:-\s+)*)([A-Za-z0-9_./@-]+|&quot;[^\n]*?&quot;|&#39;[^\n]*?&#39;)(\s*:)(?=\s|$)(.*)$/.exec(code);
+  const literals = "true|false|null|yes|no|on|off|~";
+  if (keyed) return `${keyed[1]}${span("key", keyed[2])}${keyed[3]}${highlightValue(keyed[4], literals)}${tail}`;
+  const item = /^(\s*-\s+)(.*)$/.exec(code);
+  return (item ? item[1] + highlightValue(item[2], literals) : highlightValue(code, literals)) + tail;
+}
+
+function highlightIniLine(line: string): string {
+  const [code, comment] = splitComment(line, /(^|\s)[;#].*$/);
+  const tail = comment ? span("comment", comment) : "";
+  if (/^\s*[;#]/.test(line)) return span("comment", line);
+  if (/^\s*\[.*\]\s*$/.test(code)) return span("literal", code) + tail;
+  const keyed = /^(\s*)([A-Za-z0-9_./-]+)(\s*[=:])(.*)$/.exec(code);
+  if (keyed) return `${keyed[1]}${span("key", keyed[2])}${keyed[3]}${highlightValue(keyed[4], "true|false|yes|no|on|off")}${tail}`;
+  return code + tail;
+}
+
+function highlightShellLine(line: string): string {
+  if (/^\s*#/.test(line)) return span("comment", line);
+  const [code, comment] = splitComment(line, /\s#.*$/);
+  const pattern = new RegExp(`(${STRING})|\\b(?:sudo|docker|kubectl|git|ssh|scp|sftp|cd|ls|cat|grep|systemctl|cargo|npm|pnpm|echo|export|if|then|else|fi|for|do|done)\\b|--[A-Za-z0-9-]+|\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?`, "g");
+  const colored = code.replace(pattern, (token, text) => (text ? span("string", text) : span("command", token)));
+  return colored + (comment ? span("comment", comment) : "");
+}
+
 /**
  * Remote content is escaped before the fixed, local token spans are added.
  * This function never treats bytes received from a host as HTML.
@@ -104,21 +159,7 @@ function escapeRemoteEditorHtml(value: string): string {
 export function highlightRemoteCode(value: string, language: RemoteEditorLanguage): string {
   const escaped = escapeRemoteEditorHtml(value);
   if (language === "plain") return escaped;
-  if (language === "shell") {
-    return escaped.replace(
-      /\b(?:sudo|docker|kubectl|git|ssh|scp|sftp|cd|ls|cat|grep|systemctl|cargo|npm|pnpm)\b|--[A-Za-z0-9-]+|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/g,
-      (token) => `<span class="remote-editor-token-command">${token}</span>`,
-    );
-  }
-  if (language === "json") {
-    return escaped
-      .replace(/(&quot;[^\n]*?&quot;)(?=\s*:)/g, '<span class="remote-editor-token-key">$1</span>')
-      .replace(/\b(true|false|null)\b/g, '<span class="remote-editor-token-literal">$1</span>')
-      .replace(/&#39;|\b-?\d+(?:\.\d+)?\b/g, (token) =>
-        token === "&#39;" ? token : `<span class="remote-editor-token-number">${token}</span>`,
-      );
-  }
-  const separator = language === "yaml" ? ":" : "=";
-  const keyPattern = new RegExp(`(^|\\n)([A-Za-z][A-Za-z0-9_.-]*)(?=\\s*\\${separator})`, "gm");
-  return escaped.replace(keyPattern, '$1<span class="remote-editor-token-key">$2</span>');
+  if (language === "json") return highlightJson(escaped);
+  const perLine = language === "yaml" ? highlightYamlLine : language === "ini" ? highlightIniLine : highlightShellLine;
+  return escaped.split("\n").map(perLine).join("\n");
 }

@@ -175,6 +175,28 @@ struct AuditRecordRequest {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ToolKeygenRequest {
+    kind: mobarust_tools::KeyKind,
+    comment: String,
+    passphrase: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ToolWakeRequest {
+    mac: String,
+    broadcast: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ToolDiscoverRequest {
+    cidr: String,
+    timeout_ms: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NetworkResolveRequest {
     host: String,
     timeout_ms: u64,
@@ -575,6 +597,38 @@ fn edit_saved_sessions(store: &mut SessionStore, edit: EditSavedSessions) -> Res
     store
         .apply_import(decisions)
         .map(|report| report.imported_count)
+        .map_err(|error| error.to_string())
+}
+
+/// Switches one saved SSH profile to a vault-stored password. Only the
+/// reference is written to the session file; the secret stays in the vault.
+#[tauri::command]
+fn session_use_saved_password(
+    store: State<'_, Mutex<SessionStore>>,
+    id: SessionId,
+    credential_ref: String,
+) -> Result<(), String> {
+    let credential_ref = credential_ref.trim();
+    if credential_ref.is_empty() || credential_ref.chars().any(char::is_control) {
+        return Err("Choose a credential reference without control characters.".into());
+    }
+    let mut store = store.lock().map_err(|_| "session store lock poisoned")?;
+    let mut session = store
+        .list()
+        .iter()
+        .find(|session| session.id == id)
+        .cloned()
+        .ok_or("The saved session no longer exists.")?;
+    if session.protocol != Protocol::Ssh {
+        return Err("Only SSH profiles can use a saved password.".into());
+    }
+    session.auth = AuthMethod::Password {
+        credential_ref: credential_ref.into(),
+    };
+    validate_session_credential_references(&session)?;
+    store
+        .save(session)
+        .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
@@ -1548,6 +1602,33 @@ fn session_save_remote_desktop(
 }
 
 #[tauri::command]
+fn tools_generate_key(request: ToolKeygenRequest) -> Result<mobarust_tools::GeneratedKey, String> {
+    let comment = request.comment.chars().take(120).collect::<String>();
+    mobarust_tools::generate_key(request.kind, &comment, request.passphrase.as_deref())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn tools_wake_on_lan(request: ToolWakeRequest) -> Result<(), String> {
+    mobarust_tools::send_magic_packet(&request.mac, request.broadcast.as_deref())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn tools_discover_hosts(
+    request: ToolDiscoverRequest,
+) -> Result<Vec<mobarust_tools::DiscoveredHost>, String> {
+    let timeout = diagnostic_timeout(request.timeout_ms)?;
+    mobarust_tools::discover_hosts(mobarust_tools::DiscoveryOptions {
+        cidr: request.cidr,
+        timeout,
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn network_resolve_host(request: NetworkResolveRequest) -> Result<Vec<String>, String> {
     let timeout = diagnostic_timeout(request.timeout_ms)?;
     resolve_host(request.host, timeout)
@@ -2018,6 +2099,208 @@ fn write_new_text_file(path: &Path, text: &str) -> Result<(), String> {
         }
     })?;
     Ok(())
+}
+
+/// Opens a saved web page in its own browser window. The window has no label
+/// in any capability file, so the remote page gets no access to app commands.
+#[tauri::command]
+async fn browser_open(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
+    static NEXT_BROWSER_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Enter a full web address such as https://example.com.".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Only http:// and https:// addresses can be opened.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Remove the username and password from the address.".into());
+    }
+    let label = format!("web-{}", NEXT_BROWSER_WINDOW.fetch_add(1, Ordering::Relaxed));
+    let window_title: String = title.chars().filter(|ch| !ch.is_control()).take(80).collect();
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed))
+        .title(if window_title.is_empty() { "MobaRust browser" } else { &window_title })
+        .inner_size(1180.0, 780.0)
+        .build()
+        .map_err(|error| format!("The browser window could not be opened: {error}"))?;
+    Ok(())
+}
+
+const WEB_TAB_PREFIX: &str = "webtab-";
+
+fn web_tab_label(tab_id: &str) -> Result<String, String> {
+    let clean: String = tab_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_').collect();
+    if clean.is_empty() || clean.len() > 96 {
+        return Err("This browser tab has an invalid id.".into());
+    }
+    Ok(format!("{WEB_TAB_PREFIX}{clean}"))
+}
+
+fn checked_web_url(url: &str) -> Result<tauri::Url, String> {
+    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Enter a full web address such as https://example.com.".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Only http:// and https:// addresses can be opened.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Remove the username and password from the address.".into());
+    }
+    Ok(parsed)
+}
+
+/// Shows a web page inside the main window, on top of a tab's content area. The
+/// webview is a child of the main window and has no capability, so the remote
+/// page cannot call any app command.
+#[tauri::command]
+async fn web_tab_open(app: tauri::AppHandle, tab_id: String, url: String, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+    let label = web_tab_label(&tab_id)?;
+    let parsed = checked_web_url(&url)?;
+    if app.get_webview(&label).is_some() {
+        return Ok(());
+    }
+    let window = app.get_window("main").ok_or_else(|| "The main window is not available.".to_string())?;
+    window
+        .add_child(
+            tauri::webview::WebviewBuilder::new(label, tauri::WebviewUrl::External(parsed)),
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(width.max(1.0), height.max(1.0)),
+        )
+        .map_err(|error| format!("The browser tab could not be opened: {error}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_tab_bounds(app: tauri::AppHandle, tab_id: String, x: f64, y: f64, width: f64, height: f64, visible: bool) -> Result<(), String> {
+    let label = web_tab_label(&tab_id)?;
+    let Some(webview) = app.get_webview(&label) else { return Ok(()) };
+    if visible {
+        webview.set_position(tauri::LogicalPosition::new(x, y)).map_err(|error| error.to_string())?;
+        webview.set_size(tauri::LogicalSize::new(width.max(1.0), height.max(1.0))).map_err(|error| error.to_string())?;
+        webview.show().map_err(|error| error.to_string())?;
+    } else {
+        webview.hide().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_tab_close(app: tauri::AppHandle, tab_id: String) -> Result<(), String> {
+    let label = web_tab_label(&tab_id)?;
+    if let Some(webview) = app.get_webview(&label) {
+        webview.close().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+const DETACHED_PREFIX: &str = "detached-";
+
+fn detached_label(terminal_id: &str) -> Result<String, String> {
+    let clean: String = terminal_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_').collect();
+    if clean.is_empty() || clean.len() > 96 {
+        return Err("This tab cannot be moved to its own window.".into());
+    }
+    Ok(format!("{DETACHED_PREFIX}{clean}"))
+}
+
+/// Shows a running terminal in its own window. The session stays alive in the main
+/// window; the new window mirrors its output and sends input back to the same session.
+#[tauri::command]
+async fn terminal_detach(app: tauri::AppHandle, terminal_id: String, title: String, x: Option<f64>, y: Option<f64>) -> Result<(), String> {
+    let label = detached_label(&terminal_id)?;
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let window_title: String = title.chars().filter(|ch| !ch.is_control()).take(80).collect();
+    let clean = label.trim_start_matches(DETACHED_PREFIX);
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, label.clone(), tauri::WebviewUrl::App(format!("index.html?detached={clean}").into()))
+        .title(if window_title.is_empty() { "MobaRust terminal" } else { &window_title })
+        .inner_size(960.0, 620.0);
+    if let (Some(x), Some(y)) = (x, y) {
+        builder = builder.position((x - 480.0).max(-4000.0), (y - 20.0).max(-4000.0));
+    }
+    builder
+        .build()
+        .map_err(|error| format!("The terminal window could not be opened: {error}"))?;
+    Ok(())
+}
+
+/// Closes a tab's own window so the tab shows in the main window again.
+#[tauri::command]
+fn terminal_reattach(app: tauri::AppHandle, terminal_id: String) -> Result<(), String> {
+    let label = detached_label(&terminal_id)?;
+    if let Some(window) = app.get_webview_window(&label) {
+        window.destroy().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Extensions that launch code on their own and are never opened from a remote download.
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "lnk", "reg", "hta", "cpl", "dll", "msc", "pif", "appx", "msix",
+];
+
+fn open_cache_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let root = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("The cache folder is unavailable: {error}"))?
+        .join("open");
+    std::fs::create_dir_all(&root).map_err(|error| format!("The cache folder could not be created: {error}"))?;
+    Ok(root)
+}
+
+/// Creates a private, empty folder for one downloaded file and returns the
+/// destination path inside it. Folders older than a day are removed first.
+#[tauri::command]
+fn local_open_prepare(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    let file_name = Path::new(&name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty() && !value.contains(['/', '\\', ':']))
+        .ok_or_else(|| "This file name cannot be used locally.".to_string())?
+        .to_string();
+    let root = open_cache_root(&app)?;
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in entries.flatten() {
+            let old = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|time| time.elapsed().ok()).is_some_and(|age| age > day);
+            if old {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let folder = root.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&folder).map_err(|error| format!("The cache folder could not be created: {error}"))?;
+    Ok(folder.join(file_name).to_string_lossy().into_owned())
+}
+
+/// Opens a file previously downloaded into the open-cache with the system's
+/// default program, or with the "Open with" chooser on Windows.
+#[tauri::command]
+fn local_open_file(app: tauri::AppHandle, path: String, chooser: bool) -> Result<(), String> {
+    let root = open_cache_root(&app)?.canonicalize().map_err(|error| error.to_string())?;
+    let file = PathBuf::from(&path).canonicalize().map_err(|_| "The downloaded file is missing.".to_string())?;
+    if !file.starts_with(&root) || !file.is_file() {
+        return Err("Only files downloaded for opening can be launched.".into());
+    }
+    let extension = file.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    if BLOCKED_OPEN_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(format!("Files of type .{extension} are not opened automatically. Download it and run it yourself if you trust it."));
+    }
+    let mut command = if cfg!(windows) {
+        if chooser {
+            let mut command = std::process::Command::new("rundll32.exe");
+            command.arg("shell32.dll,OpenAs_RunDLL").arg(&file);
+            command
+        } else {
+            let mut command = std::process::Command::new("explorer.exe");
+            command.arg(&file);
+            command
+        }
+    } else {
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        command.arg(&file);
+        command
+    };
+    command.spawn().map(|_| ()).map_err(|error| format!("The file could not be opened: {error}"))
 }
 
 #[tauri::command]
@@ -2607,9 +2890,18 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             app_snapshot,
+            browser_open,
+            web_tab_open,
+            web_tab_bounds,
+            web_tab_close,
+            terminal_detach,
+            terminal_reattach,
+            local_open_prepare,
+            local_open_file,
             diagnostic_export,
             session_list,
             session_edit_many,
+            session_use_saved_password,
             session_save,
             session_pin_host_key,
             session_import_openssh,
@@ -2657,6 +2949,9 @@ fn main() {
             network_diagnostic_cancel,
             network_scan_start,
             network_scan_cancel,
+            tools_generate_key,
+            tools_wake_on_lan,
+            tools_discover_hosts,
             remote_desktop_start,
             remote_desktop_framebuffer,
             remote_desktop_key,
@@ -2715,11 +3010,19 @@ fn main() {
         .expect("error while building MobaRust");
     desktop.run(move |app, event| match event {
         RunEvent::WindowEvent {
+            label,
             event: WindowEvent::CloseRequested { api, .. },
             ..
-        } if !exit_ready.load(Ordering::Acquire) => {
+        } if label == "main" && !exit_ready.load(Ordering::Acquire) => {
             api.prevent_close();
             app.exit(0);
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Destroyed,
+            ..
+        } if label.starts_with(DETACHED_PREFIX) => {
+            let _ = app.emit("tab://reattached", label.trim_start_matches(DETACHED_PREFIX).to_string());
         }
         RunEvent::ExitRequested { api, code, .. } if !exit_ready.load(Ordering::Acquire) => {
             api.prevent_exit();

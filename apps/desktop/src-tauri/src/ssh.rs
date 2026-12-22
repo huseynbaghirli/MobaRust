@@ -2733,7 +2733,13 @@ async fn list_remote_directory(
         .open_sftp()
         .await
         .map_err(|error| error.to_string())?;
-    let result = sftp.read_dir(path).await.map_err(|error| error.to_string());
+    // List the resolved absolute path so the file panel can show where it is;
+    // a path the server cannot resolve is listed as typed to keep its error.
+    let resolved = sftp.canonicalize(path.clone()).await.unwrap_or(path);
+    let result = sftp
+        .read_dir(resolved)
+        .await
+        .map_err(|error| error.to_string());
     let _ = sftp.close().await;
     result
 }

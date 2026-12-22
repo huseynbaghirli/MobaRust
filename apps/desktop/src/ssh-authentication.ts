@@ -9,7 +9,11 @@ let authenticationActive = false;
 const waitingAuthentication: Array<() => void> = [];
 
 /** One handler per IPC channel, retained for that session's reconnects. */
-export function createSshAuthHandler(onError: (message: string) => void): (event: SshAuthEvent) => void {
+export function createSshAuthHandler(
+  onError: (message: string) => void,
+  /** Receives the single typed secret of a password-style challenge. */
+  onSecret?: (secret: string) => void,
+): (event: SshAuthEvent) => void {
   const pending = new Map<string, AbortController>();
   return (event) => {
     if (event.event === "closed") {
@@ -48,7 +52,10 @@ export function createSshAuthHandler(onError: (message: string) => void): (event
             }
             responses.push(response);
           }
-          if (!controller.signal.aborted) await invoke("ssh_authentication_answer", { requestId: event.requestId, responses });
+          if (!controller.signal.aborted) {
+            if (responses.length === 1 && responses[0]) onSecret?.(responses[0]);
+            await invoke("ssh_authentication_answer", { requestId: event.requestId, responses });
+          }
         } catch {
           if (!controller.signal.aborted) {
             onError("SSH authentication could not continue. Reconnect explicitly to try again.");

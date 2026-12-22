@@ -982,9 +982,30 @@ pub struct RemoteMonitorSnapshot {
     pub memory_total_bytes: Option<u64>,
     pub memory_available_bytes: Option<u64>,
     pub root_disk_used_percent: Option<u8>,
+    pub root_disk_total_bytes: Option<u64>,
+    pub root_disk_used_bytes: Option<u64>,
+    pub cpu_used_percent: Option<u8>,
+    pub network_rx_bytes_per_second: Option<u64>,
+    pub network_tx_bytes_per_second: Option<u64>,
+    pub current_user: Option<String>,
+    pub session_count: Option<u32>,
+    pub disks: Vec<RemoteDisk>,
     pub process_count: Option<u64>,
     pub supported_metrics: Vec<String>,
 }
+
+/// One mounted filesystem reported by `df`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDisk {
+    pub mount: String,
+    pub used_percent: u8,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+const REMOTE_MONITOR_SAMPLE_SECONDS: f64 = 0.25;
+const REMOTE_MONITOR_MAX_DISKS: usize = 8;
 
 struct RemoteCommandOutput {
     stdout: Vec<u8>,
@@ -996,7 +1017,7 @@ struct RemoteCommandOutput {
 // This string is intentionally constant. User input never reaches a remote
 // shell through the monitoring API. Every individual metric is optional so a
 // BSD host, a minimal appliance, or a host without /proc can degrade cleanly.
-const REMOTE_MONITOR_COMMAND: &[u8] = br#"sh -c 'printf "__MOBARUST__hostname=%s\n" "$(hostname 2>/dev/null || true)"; printf "__MOBARUST__kernel=%s\n" "$(uname -sr 2>/dev/null || true)"; if [ -r /proc/uptime ]; then read uptime_seconds uptime_rest < /proc/uptime; printf "__MOBARUST__uptime_seconds=%s\n" "$uptime_seconds"; fi; if [ -r /proc/loadavg ]; then read load_one load_two load_three load_rest < /proc/loadavg; printf "__MOBARUST__load=%s,%s,%s\n" "$load_one" "$load_two" "$load_three"; elif command -v sysctl >/dev/null 2>&1; then load_line=$(sysctl -n vm.loadavg 2>/dev/null || true); set -- $load_line; printf "__MOBARUST__load=%s,%s,%s\n" "$(printf %s "$1" | tr -d "{}")" "$2" "$3"; fi; if [ -r /proc/meminfo ]; then mem_total=$(grep ^MemTotal: /proc/meminfo 2>/dev/null || true); set -- $mem_total; printf "__MOBARUST__mem_total_kib=%s\n" "$2"; mem_available=$(grep ^MemAvailable: /proc/meminfo 2>/dev/null || true); set -- $mem_available; printf "__MOBARUST__mem_available_kib=%s\n" "$2"; elif command -v sysctl >/dev/null 2>&1; then printf "__MOBARUST__mem_total_bytes=%s\n" "$(sysctl -n hw.memsize 2>/dev/null || true)"; fi; disk_line=$(df -P / 2>/dev/null | tail -n 1 || true); set -- $disk_line; printf "__MOBARUST__disk_root_used_percent=%s\n" "$(printf %s "$5" | tr -d "%")"; if command -v ps >/dev/null 2>&1; then printf "__MOBARUST__process_count=%s\n" "$(ps -e 2>/dev/null | tail -n +2 | wc -l | tr -d " ")"; fi'"#;
+const REMOTE_MONITOR_COMMAND: &[u8] = br#"sh -c 'printf "__MOBARUST__hostname=%s\n" "$(hostname 2>/dev/null || true)"; printf "__MOBARUST__kernel=%s\n" "$(uname -sr 2>/dev/null || true)"; if [ -r /proc/uptime ]; then read uptime_seconds uptime_rest < /proc/uptime; printf "__MOBARUST__uptime_seconds=%s\n" "$uptime_seconds"; fi; if [ -r /proc/loadavg ]; then read load_one load_two load_three load_rest < /proc/loadavg; printf "__MOBARUST__load=%s,%s,%s\n" "$load_one" "$load_two" "$load_three"; elif command -v sysctl >/dev/null 2>&1; then load_line=$(sysctl -n vm.loadavg 2>/dev/null || true); set -- $load_line; printf "__MOBARUST__load=%s,%s,%s\n" "$(printf %s "$1" | tr -d "{}")" "$2" "$3"; fi; if [ -r /proc/meminfo ]; then mem_total=$(grep ^MemTotal: /proc/meminfo 2>/dev/null || true); set -- $mem_total; printf "__MOBARUST__mem_total_kib=%s\n" "$2"; mem_available=$(grep ^MemAvailable: /proc/meminfo 2>/dev/null || true); set -- $mem_available; printf "__MOBARUST__mem_available_kib=%s\n" "$2"; elif command -v sysctl >/dev/null 2>&1; then printf "__MOBARUST__mem_total_bytes=%s\n" "$(sysctl -n hw.memsize 2>/dev/null || true)"; fi; disk_line=$(df -P / 2>/dev/null | tail -n 1 || true); set -- $disk_line; printf "__MOBARUST__disk_root_used_percent=%s\n" "$(printf %s "$5" | tr -d "%")"; printf "__MOBARUST__disk_root_total_kib=%s\n" "$2"; printf "__MOBARUST__disk_root_used_kib=%s\n" "$3"; printf "__MOBARUST__user=%s\n" "$(id -un 2>/dev/null || true)"; printf "__MOBARUST__sessions=%s\n" "$(who 2>/dev/null | wc -l | tr -d " ")"; df -P -k 2>/dev/null | tail -n +2 | grep "^/" | head -n 8 | while read fs total used avail pct mount; do printf "__MOBARUST__disk=%s|%s|%s|%s\n" "$mount" "$(printf %s "$pct" | tr -d "%")" "$total" "$used"; done; if [ -r /proc/net/dev ]; then net_first=$(grep -v "lo:" /proc/net/dev | tail -n +3 | tr ":" " " | awk "{r+=\$2;t+=\$10} END {print r,t}"); fi; if [ -r /proc/stat ]; then cpu_first=$(head -n 1 /proc/stat); sleep 0.25; cpu_second=$(head -n 1 /proc/stat); if [ -r /proc/net/dev ]; then net_second=$(grep -v "lo:" /proc/net/dev | tail -n +3 | tr ":" " " | awk "{r+=\$2;t+=\$10} END {print r,t}"); printf "__MOBARUST__net_first=%s\n" "$net_first"; printf "__MOBARUST__net_second=%s\n" "$net_second"; fi; printf "__MOBARUST__cpu_first=%s\n" "$cpu_first"; printf "__MOBARUST__cpu_second=%s\n" "$cpu_second"; fi; if command -v ps >/dev/null 2>&1; then printf "__MOBARUST__process_count=%s\n" "$(ps -e 2>/dev/null | tail -n +2 | wc -l | tr -d " ")"; fi'"#;
 
 /// A server-initiated channel created by an SSH remote `-R` forward.
 ///
@@ -4023,6 +4044,15 @@ fn parse_remote_monitor_snapshot(stdout: &[u8]) -> Result<RemoteMonitorSnapshot,
     let mut memory_total_bytes = None;
     let mut memory_available_bytes = None;
     let mut root_disk_used_percent = None;
+    let mut root_disk_total_bytes = None;
+    let mut root_disk_used_bytes = None;
+    let mut cpu_first = None;
+    let mut cpu_second = None;
+    let mut net_first = None;
+    let mut net_second = None;
+    let mut current_user = None;
+    let mut session_count = None;
+    let mut disks = Vec::new();
     let mut process_count = None;
 
     for line in text.lines() {
@@ -4069,12 +4099,55 @@ fn parse_remote_monitor_snapshot(stdout: &[u8]) -> Result<RemoteMonitorSnapshot,
             "disk_root_used_percent" => {
                 root_disk_used_percent = value.parse::<u8>().ok().filter(|percent| *percent <= 100);
             }
+            "disk_root_total_kib" => {
+                root_disk_total_bytes = value
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|kib| kib.checked_mul(1024));
+            }
+            "disk_root_used_kib" => {
+                root_disk_used_bytes = value
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|kib| kib.checked_mul(1024));
+            }
+            "user" => current_user = bounded_monitor_text(value),
+            "sessions" => session_count = value.parse().ok(),
+            "disk" => {
+                if disks.len() < REMOTE_MONITOR_MAX_DISKS
+                    && let Some(disk) = parse_remote_disk(value)
+                {
+                    disks.push(disk);
+                }
+            }
+            "net_first" => net_first = parse_net_totals(value),
+            "net_second" => net_second = parse_net_totals(value),
+            "cpu_first" => cpu_first = parse_cpu_times(value),
+            "cpu_second" => cpu_second = parse_cpu_times(value),
             "process_count" => process_count = value.parse().ok(),
             _ => {}
         }
     }
 
+    let cpu_used_percent = cpu_first
+        .zip(cpu_second)
+        .and_then(|(first, second)| cpu_busy_percent(first, second));
+    let (network_rx_bytes_per_second, network_tx_bytes_per_second) = net_first
+        .zip(net_second)
+        .map(|(first, second)| {
+            let rate = |before: u64, after: u64| {
+                (after.saturating_sub(before) as f64 / REMOTE_MONITOR_SAMPLE_SECONDS) as u64
+            };
+            (Some(rate(first.0, second.0)), Some(rate(first.1, second.1)))
+        })
+        .unwrap_or((None, None));
     let mut supported_metrics = Vec::new();
+    if network_rx_bytes_per_second.is_some() {
+        supported_metrics.push("network".to_owned());
+    }
+    if cpu_used_percent.is_some() {
+        supported_metrics.push("cpu".to_owned());
+    }
     if hostname.is_some() {
         supported_metrics.push("hostname".to_owned());
     }
@@ -4099,6 +4172,9 @@ fn parse_remote_monitor_snapshot(stdout: &[u8]) -> Result<RemoteMonitorSnapshot,
     if process_count.is_some() {
         supported_metrics.push("processes".to_owned());
     }
+    if !disks.is_empty() {
+        supported_metrics.push("disks".to_owned());
+    }
     if supported_metrics.is_empty() {
         return Err(SshError::RemoteMonitorUnsupported);
     }
@@ -4111,9 +4187,68 @@ fn parse_remote_monitor_snapshot(stdout: &[u8]) -> Result<RemoteMonitorSnapshot,
         memory_total_bytes,
         memory_available_bytes,
         root_disk_used_percent,
+        root_disk_total_bytes,
+        root_disk_used_bytes,
+        cpu_used_percent,
+        network_rx_bytes_per_second,
+        network_tx_bytes_per_second,
+        current_user,
+        session_count,
+        disks,
         process_count,
         supported_metrics,
     })
+}
+
+fn parse_remote_disk(value: &str) -> Option<RemoteDisk> {
+    let mut parts = value.rsplitn(4, '|');
+    let used_kib = parts.next()?.parse::<u64>().ok()?;
+    let total_kib = parts.next()?.parse::<u64>().ok()?;
+    let used_percent = parts
+        .next()?
+        .parse::<u8>()
+        .ok()
+        .filter(|percent| *percent <= 100)?;
+    let mount = bounded_monitor_text(parts.next()?)?;
+    Some(RemoteDisk {
+        mount,
+        used_percent,
+        total_bytes: total_kib.checked_mul(1024)?,
+        used_bytes: used_kib.checked_mul(1024)?,
+    })
+}
+
+/// `(received, sent)` byte totals from `"<rx> <tx>"`.
+fn parse_net_totals(value: &str) -> Option<(u64, u64)> {
+    let mut fields = value.split_whitespace();
+    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+}
+
+/// `(busy, total)` jiffies from a `cpu  user nice system idle iowait ...` line.
+fn parse_cpu_times(line: &str) -> Option<(u64, u64)> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let values = fields
+        .take(8)
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if values.len() < 4 {
+        return None;
+    }
+    let total = values
+        .iter()
+        .try_fold(0_u64, |sum, value| sum.checked_add(*value))?;
+    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+    Some((total.saturating_sub(idle), total))
+}
+
+fn cpu_busy_percent(first: (u64, u64), second: (u64, u64)) -> Option<u8> {
+    let total = second.1.checked_sub(first.1).filter(|delta| *delta > 0)?;
+    let busy = second.0.saturating_sub(first.0).min(total);
+    u8::try_from(busy * 100 / total).ok()
 }
 
 fn bounded_monitor_text(value: &str) -> Option<String> {
@@ -5061,6 +5196,35 @@ mod tests {
         assert_eq!(snapshot.process_count, Some(9));
         assert_eq!(snapshot.load_average, Some([0.10, 0.20, 0.30]));
         assert!(snapshot.supported_metrics.contains(&"memory".to_owned()));
+    }
+
+    #[test]
+    fn remote_monitor_parser_reports_cpu_and_disk_sizes() {
+        let snapshot = parse_remote_monitor_snapshot(
+            b"__MOBARUST__disk_root_used_percent=50\n__MOBARUST__disk_root_total_kib=200\n__MOBARUST__disk_root_used_kib=100\n__MOBARUST__cpu_first=cpu  100 0 100 800 0 0 0 0\n__MOBARUST__cpu_second=cpu  150 0 150 900 0 0 0 0\n",
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.root_disk_total_bytes, Some(200 * 1024));
+        assert_eq!(snapshot.root_disk_used_bytes, Some(100 * 1024));
+        // 100 of the 200 jiffies between the samples were busy.
+        assert_eq!(snapshot.cpu_used_percent, Some(50));
+    }
+
+    #[test]
+    fn remote_monitor_parser_reports_network_users_and_disks() {
+        let snapshot = parse_remote_monitor_snapshot(
+            b"__MOBARUST__user=ops\n__MOBARUST__sessions=3\n__MOBARUST__net_first=1000 2000\n__MOBARUST__net_second=1100 2050\n__MOBARUST__disk=/|59|100|59\n__MOBARUST__disk=/boot|35|10|3\n__MOBARUST__disk=bad|x|1|1\n",
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.current_user.as_deref(), Some("ops"));
+        assert_eq!(snapshot.session_count, Some(3));
+        assert_eq!(snapshot.network_rx_bytes_per_second, Some(400));
+        assert_eq!(snapshot.network_tx_bytes_per_second, Some(200));
+        assert_eq!(snapshot.disks.len(), 2);
+        assert_eq!(snapshot.disks[1].mount, "/boot");
+        assert_eq!(snapshot.disks[1].used_percent, 35);
     }
 
     #[test]

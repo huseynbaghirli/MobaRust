@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default permissions for the MobaRust operator workspace",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "windows": ["main", "detached-*"],
+  "permissions": ["core:default", "core:window:allow-set-fullscreen", "core:window:allow-is-fullscreen"]
 }

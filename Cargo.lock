@@ -2874,6 +2874,7 @@ dependencies = [
  "mobarust-ssh",
  "mobarust-store",
  "mobarust-telnet",
+ "mobarust-tools",
  "mobarust-vault",
  "objc2",
  "objc2-app-kit",
@@ -2995,6 +2996,20 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "tokio",
+]
+
+[[package]]
+name = "mobarust-tools"
+version = "0.3.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "mobarust-network",
+ "rand_core 0.10.1",
+ "russh",
+ "serde",
+ "thiserror 2.0.20",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

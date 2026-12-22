@@ -6,8 +6,9 @@ export function promptText(message: string, initialValue = "", options: { multil
   return openDialogue(message, initialValue, options);
 }
 
-export async function confirmAction(message: string, title?: string, accept?: string): Promise<boolean> {
-  return await openDialogue(message, undefined, { title, accept }) !== null;
+/** `focusAccept` starts on the accept button; use it only for harmless, reversible choices. */
+export async function confirmAction(message: string, title?: string, accept?: string, focusAccept = false): Promise<boolean> {
+  return await openDialogue(message, undefined, { title, accept, focusAccept }) !== null;
 }
 
 /** Review configured shell input before opening a local or SSH session. */
@@ -33,7 +34,7 @@ export async function chooseOverwrite(message: string): Promise<boolean | null> 
   return choice === null ? null : choice === "yes";
 }
 
-function openDialogue(message: string, initialValue: string | undefined, options: { multiline?: boolean; readOnly?: boolean; createOnly?: boolean; secret?: boolean; signal?: AbortSignal; reviewText?: string; title?: string; accept?: string } = {}): Promise<string | null> {
+function openDialogue(message: string, initialValue: string | undefined, options: { focusAccept?: boolean; multiline?: boolean; readOnly?: boolean; createOnly?: boolean; secret?: boolean; signal?: AbortSignal; reviewText?: string; title?: string; accept?: string } = {}): Promise<string | null> {
   if (pending || options.signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
@@ -111,13 +112,22 @@ function openDialogue(message: string, initialValue: string | undefined, options
     dialog.addEventListener("close", cancel);
     // Keep ordinary application shortcuts out of the input. Emergency keys
     // are handled in window capture; Escape still cancels the dialog normally.
-    dialog.addEventListener("keydown", (event) => { if (event.key !== "Escape") event.stopPropagation(); });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") event.stopPropagation();
+      // Left/Right step between the footer buttons, so a choice never needs the mouse.
+      if (input || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+      const buttons = [...dialog.querySelectorAll<HTMLButtonElement>(".quick-connect-footer button")];
+      const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      if (at < 0) return;
+      event.preventDefault();
+      buttons[(at + (event.key === "ArrowRight" ? 1 : buttons.length - 1)) % buttons.length].focus();
+    });
     window.addEventListener("pagehide", cancel);
     options.signal?.addEventListener("abort", cancel, { once: true });
     try {
       document.body.append(dialog);
       dialog.showModal();
-      (input ?? cancelButton).focus();
+      (input ?? (options.focusAccept ? dialog.querySelector<HTMLButtonElement>('button[type="submit"]') : null) ?? cancelButton).focus();
       input?.select();
     } catch {
       cancel(); // Unsupported/closing webviews fail closed, without a value.

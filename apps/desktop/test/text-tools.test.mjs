@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import { base64Decode, base64Encode, diffLines, diffRows, diffWords, hexDecode, hexEncode, jsonFormat, sortLines, textStats, urlDecode, TEXT_OPERATIONS } from "../src/text-tools.ts";
+
+assert.equal(base64Encode("hello"), "aGVsbG8=");
+assert.equal(base64Decode("aGVsbG8="), "hello");
+assert.equal(base64Decode(base64Encode("Salam, dünya ğüşiöç ✓")), "Salam, dünya ğüşiöç ✓");
+assert.equal(base64Decode("aGVsbG8"), "hello");
+assert.throws(() => base64Decode("!!!"));
+assert.equal(hexDecode(hexEncode("Hi ✓")), "Hi ✓");
+assert.throws(() => hexDecode("zz"));
+assert.equal(urlDecode("a%20b+c"), "a b c");
+assert.throws(() => urlDecode("%E0%A4%A"));
+assert.equal(jsonFormat('{"a":1}', undefined), '{"a":1}');
+assert.equal(jsonFormat('{"a":1}', 2), '{\n  "a": 1\n}');
+assert.throws(() => jsonFormat("{", 2));
+assert.equal(sortLines("b\na\nb", true), "a\nb");
+assert.deepEqual(textStats("a b\nc"), { lines: 2, words: 3, chars: 5, bytes: 5 });
+assert.deepEqual(diffLines("a\nb\nc", "a\nx\nc").map((line) => line.kind), ["same", "del", "add", "same"]);
+assert.deepEqual(diffLines("", "x"), [{ kind: "add", text: "x" }]);
+assert.throws(() => diffLines("x\n".repeat(2500), "y"));
+const sha = TEXT_OPERATIONS.find((operation) => operation.id === "sha256");
+assert.equal(await sha.run("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+const rows = diffRows("a\nold word here\nc", "a\nnew word here\nc\nd");
+assert.deepEqual(rows.map((row) => row.kind), ["same", "change", "same", "add"]);
+assert.equal(rows[1].left.no, 2);
+assert.equal(rows[3].left, null);
+assert.equal(rows[3].right.no, 4);
+const [wordLeft, wordRight] = diffWords("old word here", "new word here");
+assert.deepEqual(wordLeft.filter((part) => part.changed).map((part) => part.text), ["old"]);
+assert.deepEqual(wordRight.filter((part) => part.changed).map((part) => part.text), ["new"]);
+assert.deepEqual(diffRows("", ""), []);

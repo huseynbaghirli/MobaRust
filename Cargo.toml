@@ -9,6 +9,7 @@ members = [
   "crates/mobarust-telnet",
   "crates/mobarust-serial",
   "crates/mobarust-network",
+  "crates/mobarust-tools",
   "apps/desktop/src-tauri",
   "xtask",
 ]
