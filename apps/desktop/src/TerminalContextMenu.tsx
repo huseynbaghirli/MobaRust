@@ -18,6 +18,10 @@ export type TerminalMenuActions = {
   readonly scrollTop: () => void;
   readonly scrollBottom: () => void;
   readonly setSyntax: (mode: SyntaxMode) => void;
+  readonly copyOnSelect: boolean;
+  readonly toggleCopyOnSelect: () => void;
+  readonly rightClickPaste: boolean;
+  readonly toggleRightClickPaste: () => void;
   readonly runMacro: () => void;
   readonly recordMacro: () => void;
   readonly saveToFile: () => void;
@@ -56,6 +60,9 @@ export function TerminalContextMenu({ x, y, actions, onClose }: Props) {
     <Item label="Paste" hint="Ctrl+Shift+V" onClick={run(actions.paste)} />
     <Item label="Select all" onClick={run(actions.selectAll)} />
     <Item label="Find" hint="Ctrl+F" onClick={run(actions.find)} />
+    <Sep />
+    <Item label="Selecting text copies it" checked={actions.copyOnSelect} onClick={run(actions.toggleCopyOnSelect)} />
+    <Item label="Right-click pastes" checked={actions.rightClickPaste} onClick={run(actions.toggleRightClickPaste)} />
     <Sep />
     <Submenu label="Font settings">
       <Item label="Increase font size" onClick={run(actions.fontLarger)} />

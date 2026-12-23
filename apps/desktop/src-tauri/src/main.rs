@@ -10,6 +10,8 @@ mod serial;
 mod ssh;
 mod telnet;
 mod terminal;
+#[cfg(windows)]
+mod windows_clipboard;
 
 use mobarust_core::{
     AppSettings, AuditEvent, AuditEventKind, AuthMethod, JumpHostRecord, Protocol,
@@ -338,6 +340,12 @@ fn clipboard_write_text(app: tauri::AppHandle, text: String) -> Result<(), Strin
         gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
     })
     .map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command(async)]
+fn clipboard_read_text() -> Result<String, String> {
+    windows_clipboard::read_text()
 }
 
 /// Runs macOS's own clipboard tools, which use the UTF-8 locale given here.
@@ -3022,7 +3030,6 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             clipboard_read_text,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             clipboard_write_text,

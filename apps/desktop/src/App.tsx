@@ -818,18 +818,18 @@ function quickActions(keyboard: AppSettings["keyboard"]): Array<{ label: string;
 }
 
 const isLinuxApp = () => IS_TAURI && navigator.platform.includes("Linux");
-// WebKit denies pages the clipboard on Linux and asks for every read on macOS,
-// so both use it natively.
-const usesNativeClipboard = () => isLinuxApp() || (IS_TAURI && navigator.platform.startsWith("Mac"));
+// WebKit, on Linux and macOS, restricts writing to the clipboard as well.
+const writesNativeClipboard = () => isLinuxApp() || (IS_TAURI && navigator.platform.startsWith("Mac"));
 
 async function writeClipboardText(text: string): Promise<void> {
-  if (usesNativeClipboard()) await invoke("clipboard_write_text", { text });
+  if (writesNativeClipboard()) await invoke("clipboard_write_text", { text });
   else await navigator.clipboard.writeText(text);
 }
 
 async function readClipboardText(): Promise<string> {
   try {
-    if (usesNativeClipboard()) return await invoke<string>("clipboard_read_text");
+    // A page that reads the clipboard has to wait for the user's permission.
+    if (IS_TAURI) return await invoke<string>("clipboard_read_text");
     return await navigator.clipboard.readText();
   } catch {
     throw new Error("Clipboard text is unavailable. Use the keyboard paste shortcut.");
@@ -915,10 +915,16 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
     terminal.open(host);
     const title = terminal.onTitleChange((value) => onTitleChange(workspaceId, value));
     const bell = terminal.onBell(() => onBell(workspaceId));
-    const selectionCopy = terminal.onSelectionChange(() => {
-      const selection = terminal.getSelection();
-      if (copyOnSelectRef.current && selection) void navigator.clipboard?.writeText(selection).catch(() => undefined);
-    });
+    // Copies when the mouse is released, so neither a half-finished selection
+    // nor a match highlighted by Find replaces the clipboard.
+    const copySelection = () => window.setTimeout(() => {
+      const selection = disposed ? "" : terminal.getSelection();
+      if (copyOnSelectRef.current && selection) void writeClipboardText(selection).catch(() => undefined);
+    }, 0);
+    const onSelectionStart = (event: MouseEvent) => {
+      if (event.button === 0 && copyOnSelectRef.current) window.addEventListener("mouseup", copySelection, { once: true });
+    };
+    host.addEventListener("mousedown", onSelectionStart, true);
     const searchResults = searchAddon.onDidChangeResults((event) => onSearchResults(workspaceId, event.resultIndex, event.resultCount));
     const terminalLinks = terminal.registerLinkProvider(createTerminalHttpLinkProvider(
       (bufferLineNumber) => terminal.buffer.active.getLine(bufferLineNumber),
@@ -1116,7 +1122,7 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
       input.dispose();
       title.dispose();
       bell.dispose();
-      selectionCopy.dispose();
+      host.removeEventListener("mousedown", onSelectionStart, true);
       searchResults.dispose();
       terminalLinks.dispose();
       host.removeEventListener("paste", onPaste, true);
@@ -2994,6 +3000,25 @@ function App() {
     }
   }, [updateTerminalAppearance]);
 
+  const toggleCopyOnSelect = async () => {
+    const terminal = { ...settingsRef.current.terminal, copyOnSelect: !settingsRef.current.terminal.copyOnSelect };
+    const next = { ...settingsRef.current, terminal };
+    try {
+      const saved = IS_TAURI ? await invoke<AppSettings>("settings_save", { settings: next }) : next;
+      settingsRef.current = saved;
+      setSettings(saved);
+      setSessionNotice(terminal.copyOnSelect ? "Selecting text now copies it." : "Selecting text no longer copies it.");
+    } catch (error) {
+      setConnectionError(`The setting could not be saved: ${String(error)}`);
+    }
+  };
+
+  const toggleRightClickPaste = () => {
+    const rightClickPaste = !terminalAppearance.rightClickPaste;
+    updateTerminalAppearance({ ...terminalAppearance, rightClickPaste });
+    setSessionNotice(rightClickPaste ? "Right-click now pastes. Hold Ctrl and right-click for this menu." : "Right-click opens this menu again.");
+  };
+
   const toggleTheme = async () => {
     if (themeSaving) return;
     const next = { ...settingsRef.current, general: { ...settingsRef.current.general, theme: colorTheme === "dark" ? "light" as const : "dark" as const } };
@@ -4578,7 +4603,7 @@ function App() {
     const stillConnected = pinRemoteFileConnection(remoteSessionId);
     const kind = entry.isSymlink ? "symbolic link" : entry.isDirectory ? "directory" : "file";
     const details = entry.isSymlink ? "\n\nThe link itself will be removed; its target will be kept." : entry.isDirectory ? "\n\nOnly empty directories can be deleted." : "";
-    if (!stillConnected() || !await confirmAction(`Delete remote ${kind} ${quoteRemotePromptPath(entry.path)}?${details}`) || !stillConnected() || remoteSessionIdRef.current !== remoteSessionId) return;
+    if (!stillConnected() || !await confirmAction(`Delete this ${kind} from the server?\n\n${quoteRemotePromptPath(entry.path)}${details}\n\nThis cannot be undone.`, "Delete from server?", "Delete from server") || !stillConnected() || remoteSessionIdRef.current !== remoteSessionId) return;
     try {
       await invoke("ssh_delete_remote", { terminalId: remoteSessionId, path: entry.path });
       setConnectionError(null);
@@ -5885,6 +5910,10 @@ function App() {
           scrollTop: () => instance?.terminal.scrollToTop(),
           scrollBottom: () => instance?.terminal.scrollToBottom(),
           setSyntax: chooseTerminalSyntax,
+          copyOnSelect: settings.terminal.copyOnSelect,
+          toggleCopyOnSelect: () => void toggleCopyOnSelect(),
+          rightClickPaste: terminalAppearance.rightClickPaste,
+          toggleRightClickPaste,
           runMacro: () => setMacrosOpen(true),
           recordMacro: startMacroRecording,
           saveToFile: () => void saveTerminalOutput(id),
@@ -6443,10 +6472,11 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
           {item("Open with…", () => onOpenExternal(entry, true), !entry.isRegular)}
           {item("Open with default program", () => onOpenExternal(entry, false), !entry.isRegular)}
           {item("Download", () => onDownload(entry, entry.isDirectory ? "sftp" : transferProtocol))}
-          {item("Delete", () => onDelete(entry), false, true)}
           {item("Rename", () => onRename(entry))}
           {item("Copy file path", () => onCopyPath(entry))}
           {item("Permissions…", () => onSetPermissions(entry))}
+          <div className="tcm-sep" role="separator" />
+          {item("Delete from server", () => onDelete(entry), false, true)}
         </>;
       })()}
     </div>}
@@ -7930,8 +7960,8 @@ function SettingsModal({ settings, colorTheme, terminalAppearance, error, portab
             <label>Terminal palette<select value={appearance.palette} onChange={(event) => setAppearance((current) => ({ ...current, palette: event.target.value as TerminalAppearance["palette"] }))}>{Object.entries(terminalPaletteLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
             <label>Scrollback lines<input type="number" min="100" max="100000" value={scrollbackLines} onChange={(event) => setScrollbackLines(event.target.value)} /><small>100–100,000 lines.</small></label>
             <label className="settings-check"><input type="checkbox" checked={cursorBlink} onChange={(event) => setCursorBlink(event.target.checked)} /> Cursor blink</label>
-            <label className="settings-check"><input type="checkbox" checked={copyOnSelect} onChange={(event) => setCopyOnSelect(event.target.checked)} /> Copy on select</label>
-            <label className="settings-check"><input type="checkbox" checked={appearance.rightClickPaste} onChange={(event) => setAppearance((current) => ({ ...current, rightClickPaste: event.target.checked }))} /> Right-click paste</label>
+            <label className="settings-check"><input type="checkbox" checked={copyOnSelect} onChange={(event) => setCopyOnSelect(event.target.checked)} /> Selecting text copies it</label>
+            <label className="settings-check"><input type="checkbox" checked={appearance.rightClickPaste} onChange={(event) => setAppearance((current) => ({ ...current, rightClickPaste: event.target.checked }))} /> Right-click pastes (Ctrl + right-click opens the menu)</label>
             <label className="settings-check"><input type="checkbox" checked={confirmMultilinePaste} onChange={(event) => setConfirmMultilinePaste(event.target.checked)} /> Confirm multiline paste</label>
           </div>
         </div>
