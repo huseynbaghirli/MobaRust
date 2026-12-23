@@ -41,6 +41,71 @@ pub fn validate_server_name(value: &str) -> std::io::Result<()> {
     implementation::validate_server_name(value)
 }
 
+/// What failed below the RDP protocol, without any peer-supplied text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportFailure {
+    UntrustedCertificate,
+    Tls,
+    Refused,
+    TimedOut,
+    Closed,
+    Unreachable,
+    Other,
+}
+
+/// Finds the transport cause in an error chain.
+pub fn classify_failure(error: &(dyn std::error::Error + 'static)) -> TransportFailure {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        #[cfg(feature = "rustls")]
+        if let Some(failure) = implementation::classify_tls(cause) {
+            return failure;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            // `io::Error::source` skips the wrapped error itself.
+            if let Some(inner) = io.get_ref() {
+                current = Some(inner);
+                continue;
+            }
+            return classify_io(io.kind());
+        }
+        current = cause.source();
+    }
+    TransportFailure::Other
+}
+
+fn classify_io(kind: std::io::ErrorKind) -> TransportFailure {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused => TransportFailure::Refused,
+        ErrorKind::TimedOut => TransportFailure::TimedOut,
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::UnexpectedEof => {
+            TransportFailure::Closed
+        }
+        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NotFound => {
+            TransportFailure::Unreachable
+        }
+        _ => TransportFailure::Other,
+    }
+}
+
+static TRUSTED_CERTIFICATE: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+static REJECTED_CERTIFICATE: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
+/// Accepts exactly one certificate that no trusted authority signed, named by
+/// its SHA-256 fingerprint. The user approves it once, as with SSH host keys;
+/// any other certificate still has to pass the platform check.
+pub fn set_trusted_certificate(fingerprint: Option<[u8; 32]>) {
+    if let Ok(mut trusted) = TRUSTED_CERTIFICATE.lock() {
+        *trusted = fingerprint;
+    }
+}
+
+/// The fingerprint of the last certificate the platform check rejected.
+pub fn rejected_certificate() -> Option<[u8; 32]> {
+    REJECTED_CERTIFICATE.lock().ok().and_then(|rejected| *rejected)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NegotiatedTls {
     pub version: Option<String>,

@@ -50,10 +50,10 @@ export const terminalThemes: Record<ColorTheme | "highContrast", ITheme> = {
     background: "#fbfaf7", foreground: "#26272a", cursor: "#c4501a",
     cursorAccent: "#fbfaf7", selectionBackground: "#ecd3c3",
     black: "#26272a", red: "#b8352d", green: "#2b7a3d", yellow: "#8a640a",
-    blue: "#2f62b3", magenta: "#8b3fa0", cyan: "#1d746a", white: "#dedcd6",
+    blue: "#2f62b3", magenta: "#8b3fa0", cyan: "#1d746a", white: "#55575c",
     brightBlack: "#686b70", brightRed: "#c9463d", brightGreen: "#378a4a",
     brightYellow: "#9a700c", brightBlue: "#3b72c4", brightMagenta: "#9c50b0",
-    brightCyan: "#25867a", brightWhite: "#ffffff",
+    brightCyan: "#25867a", brightWhite: "#3a3b3f",
   },
   highContrast: {
     background: "#08090b", foreground: "#ffffff", cursor: "#ffea50",

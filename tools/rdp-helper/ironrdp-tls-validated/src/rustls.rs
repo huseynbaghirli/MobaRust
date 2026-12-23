@@ -4,10 +4,15 @@ use std::io::BufReader;
 #[cfg(feature = "fixture-ca")]
 use std::path::Path;
 
-use rustls_platform_verifier::ConfigVerifierExt as _;
+use std::sync::Arc;
+
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio_rustls::rustls;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
 pub type TlsStream<S> = tokio_rustls::client::TlsStream<S>;
 
@@ -83,9 +88,79 @@ fn client_config() -> io::Result<rustls::ClientConfig> {
     platform_client_config()
 }
 
+pub(crate) fn classify_tls(
+    cause: &(dyn std::error::Error + 'static),
+) -> Option<super::TransportFailure> {
+    match cause.downcast_ref::<rustls::Error>()? {
+        rustls::Error::InvalidCertificate(_) => Some(super::TransportFailure::UntrustedCertificate),
+        _ => Some(super::TransportFailure::Tls),
+    }
+}
+
+/// The platform check, plus the one certificate the user approved.
+#[derive(Debug)]
+struct PinnedOrPlatformVerifier {
+    platform: rustls_platform_verifier::Verifier,
+}
+
+impl ServerCertVerifier for PinnedOrPlatformVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fingerprint: [u8; 32] = Sha256::digest(end_entity).into();
+        let trusted = super::TRUSTED_CERTIFICATE
+            .lock()
+            .is_ok_and(|trusted| *trusted == Some(fingerprint));
+        if trusted {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.platform
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .inspect_err(|_| {
+                if let Ok(mut rejected) = super::REJECTED_CERTIFICATE.lock() {
+                    *rejected = Some(fingerprint);
+                }
+            })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.platform.supported_verify_schemes()
+    }
+}
+
 fn platform_client_config() -> io::Result<rustls::ClientConfig> {
-    rustls::ClientConfig::with_platform_verifier()
-        .map_err(|error| io::Error::other(format!("platform certificate verifier: {error}")))
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let platform = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
+        .map_err(|error| io::Error::other(format!("platform certificate verifier: {error}")))?;
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedOrPlatformVerifier { platform }))
+        .with_no_client_auth())
 }
 
 #[cfg(feature = "fixture-ca")]

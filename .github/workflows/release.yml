@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      include_rdp:
+        description: 'Include the experimental RDP helper (RUSTSEC-2023-0071). For personal test builds only.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -60,6 +65,9 @@ jobs:
         run: pnpm tauri icon src-tauri/icons/icon.png
       - name: Build installers
         working-directory: apps/desktop
+        env:
+          # Empty for tags, so published releases stay without this helper.
+          MOBARUST_INCLUDE_RDP: ${{ inputs.include_rdp && '1' || '' }}
         run: pnpm tauri build --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json -- --locked
       - name: Check binary startup
         shell: bash

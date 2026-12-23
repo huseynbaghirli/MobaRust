@@ -11,7 +11,6 @@ import {
   remoteDesktopCanReceiveClipboard,
   remoteDesktopCanSendClipboard,
   remoteDesktopTransportLabel,
-  supportsNativeRdpClipboard,
 } from "../src/remote-desktop-profile.ts";
 import {
   formatSessionEnvironment,
@@ -166,14 +165,6 @@ assert.equal(
 assert.equal(experimentalDesktopTargetError("vnc", "example.invalid", true), null);
 assert.equal(experimentalDesktopTargetError("vnc", "::1"), null);
 assert.equal(experimentalDesktopTargetError("ssh", "example.invalid"), null);
-assert.equal(supportsNativeRdpClipboard("Win32"), true);
-assert.equal(supportsNativeRdpClipboard("MacIntel"), false);
-assert.equal(supportsNativeRdpClipboard("Linux x86_64"), false);
-assert.equal(supportsNativeRdpClipboard(""), false);
-assert.equal(
-  supportsNativeRdpClipboard(undefined),
-  Boolean(globalThis.navigator?.platform.startsWith("Win")),
-);
 assert.equal(remoteDesktopTransportLabel(null), "Transport status unavailable");
 assert.equal(remoteDesktopTransportLabel({ serverResize: true, clipboard: false, transportEncrypted: true }), "TLS transport");
 assert.equal(remoteDesktopTransportLabel({ serverResize: false, clipboard: true, transportEncrypted: false }), "Unencrypted transport");

@@ -133,7 +133,7 @@ async fn real_helper_process_round_trips_native_start_and_exits_on_closed_loopba
                 && !capabilities.audio
                 && capabilities.gateway
                 && capabilities.transport_encrypted
-                && capabilities.clipboard == cfg!(windows)
+                && capabilities.clipboard
     ));
 
     let mut terminal_state = None;

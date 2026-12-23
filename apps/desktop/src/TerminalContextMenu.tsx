@@ -67,7 +67,7 @@ export function TerminalContextMenu({ x, y, actions, onClose }: Props) {
       <Item label="Scroll to top" onClick={run(actions.scrollTop)} />
       <Item label="Scroll to bottom" onClick={run(actions.scrollBottom)} />
     </Submenu>
-    <Submenu label="Syntax highlighting">
+    <Submenu label="Terminal colouring">
       {SYNTAX_MODES.map((mode) => <Item key={mode.id} label={mode.label} checked={actions.syntax === mode.id} onClick={run(() => actions.setSyntax(mode.id))} />)}
     </Submenu>
     <Sep />

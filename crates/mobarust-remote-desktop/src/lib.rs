@@ -128,7 +128,7 @@ impl HelperCapabilities {
     pub fn rdp() -> Self {
         Self {
             protocol: DesktopProtocol::Rdp,
-            clipboard: cfg!(windows),
+            clipboard: true,
             audio: false,
             server_resize: true,
             local_scaling: true,
@@ -253,6 +253,14 @@ pub struct HelperLaunchConfig {
     /// Defaults to false so old configs remain loopback-only.
     #[serde(default)]
     pub allow_insecure_vnc: bool,
+    /// RDP only: SHA-256 fingerprint of a server certificate the user approved
+    /// although no trusted authority signed it.
+    #[serde(default)]
+    pub trusted_certificate: Option<String>,
+    /// RDP only: the local display scale in percent, so remote text is sized
+    /// like local text.
+    #[serde(default = "default_desktop_scale")]
+    pub desktop_scale: u16,
     /// Opaque vault identifier. The secret value is never part of this type.
     pub credential_ref: String,
     #[serde(default = "default_remote_desktop_reconnect_enabled")]
@@ -280,6 +288,8 @@ impl fmt::Debug for HelperLaunchConfig {
             .field("clipboard_enabled", &self.clipboard_enabled)
             .field("vnc_quality", &self.vnc_quality)
             .field("allow_insecure_vnc", &self.allow_insecure_vnc)
+            .field("trusted_certificate", &self.trusted_certificate)
+            .field("desktop_scale", &self.desktop_scale)
             .field("credential_ref", &"<opaque-reference>")
             .field("reconnect_enabled", &self.reconnect_enabled)
             .field("reconnect_attempts", &self.reconnect_attempts)
@@ -550,6 +560,10 @@ impl HelperLaunchConfig {
             if self.clipboard_enabled {
                 arguments.push("--clipboard-enabled".into());
             }
+            if let Some(fingerprint) = &self.trusted_certificate {
+                arguments.extend(["--trusted-certificate".into(), fingerprint.clone()]);
+            }
+            arguments.extend(["--desktop-scale".into(), self.desktop_scale.to_string()]);
             if let Some(endpoint) = self.gateway_endpoint.as_deref() {
                 arguments.extend(["--gateway-endpoint".into(), endpoint.into()]);
             }
@@ -682,6 +696,9 @@ pub enum HelperEvent {
     Clipboard {
         text: Zeroizing<String>,
     },
+    Cursor {
+        shape: CursorShape,
+    },
     Diagnostic {
         level: DiagnosticLevel,
         message: String,
@@ -724,11 +741,55 @@ impl fmt::Debug for HelperEvent {
                 .debug_struct("Clipboard")
                 .field("bytes", &text.len())
                 .finish(),
+            Self::Cursor { .. } => formatter.debug_struct("Cursor").finish(),
             Self::Diagnostic { level, message } => formatter
                 .debug_struct("Diagnostic")
                 .field("level", level)
                 .field("message_bytes", &message.len())
                 .finish(),
+        }
+    }
+}
+
+pub const MAX_CURSOR_SIZE: u16 = 128;
+
+fn default_desktop_scale() -> u16 {
+    100
+}
+
+/// The mouse cursor the remote desktop wants shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum CursorShape {
+    Default,
+    Hidden,
+    Bitmap {
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: Vec<u8>,
+    },
+}
+
+impl CursorShape {
+    fn validate(&self) -> Result<(), HelperProtocolError> {
+        let Self::Bitmap {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba,
+        } = self
+        else {
+            return Ok(());
+        };
+        let expected = usize::from(*width) * usize::from(*height) * 4;
+        let sized = (1..=MAX_CURSOR_SIZE).contains(width) && (1..=MAX_CURSOR_SIZE).contains(height);
+        if sized && hotspot_x < width && hotspot_y < height && rgba.len() == expected {
+            Ok(())
+        } else {
+            Err(HelperProtocolError::InvalidCursor)
         }
     }
 }
@@ -769,6 +830,7 @@ impl HelperEvent {
             Self::Clipboard { text } if text.len() > MAX_CLIPBOARD_BYTES => {
                 Err(HelperProtocolError::ClipboardTooLarge { bytes: text.len() })
             }
+            Self::Cursor { shape } => shape.validate(),
             Self::Diagnostic { message, .. } if message.len() > MAX_DIAGNOSTIC_BYTES => {
                 Err(HelperProtocolError::DiagnosticTooLarge {
                     bytes: message.len(),
@@ -931,6 +993,8 @@ pub enum HelperProtocolError {
     InvalidReconnectAttempts { attempts: u8 },
     #[error("invalid display size {width}x{height}")]
     InvalidDisplaySize { width: u16, height: u16 },
+    #[error("remote cursor image is invalid")]
+    InvalidCursor,
     #[error("clipboard payload is too large: {bytes} bytes")]
     ClipboardTooLarge { bytes: usize },
     #[error("wheel delta is outside the supported range: {delta}")]
@@ -1315,6 +1379,9 @@ impl HelperSupervisor {
     }
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn helper_command(config: &HelperLaunchConfig) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&config.program);
     command
@@ -1327,12 +1394,53 @@ fn helper_command(config: &HelperLaunchConfig) -> tokio::process::Command {
         // helper and avoids retaining uncontrolled process output.
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    // The helper is a console program. Without this flag Windows opens a console
+    // window for it, and closing that window ends the remote session.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    // Windows cannot load its socket or crypto providers without SystemRoot,
+    // so a fully empty environment makes every connection fail at once.
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
     command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_images_are_bounded_and_complete() {
+        let cursor = |width: u16, hotspot_x: u16, bytes: usize| HelperEvent::Cursor {
+            shape: CursorShape::Bitmap {
+                width,
+                height: 2,
+                hotspot_x,
+                hotspot_y: 0,
+                rgba: vec![0; bytes],
+            },
+        };
+        assert!(cursor(2, 1, 16).validate().is_ok());
+        assert!(cursor(2, 2, 16).validate().is_err());
+        assert!(cursor(2, 1, 15).validate().is_err());
+        assert!(cursor(MAX_CURSOR_SIZE + 1, 0, 1032).validate().is_err());
+        assert!(encode_event_frame(&HelperEvent::Cursor { shape: CursorShape::Hidden }).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_environment_keeps_only_the_windows_system_root() {
+        let command = helper_command(&launch_config());
+        let names: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_some())
+            .map(|(name, _)| name.to_string_lossy().to_ascii_uppercase())
+            .collect();
+        assert_eq!(names, ["SYSTEMROOT"]);
+    }
 
     fn launch_config() -> HelperLaunchConfig {
         HelperLaunchConfig {
@@ -1354,6 +1462,8 @@ mod tests {
             clipboard_enabled: false,
             vnc_quality: "balanced".into(),
             allow_insecure_vnc: false,
+            trusted_certificate: None,
+            desktop_scale: default_desktop_scale(),
             credential_ref: "credential:test-only".into(),
             reconnect_enabled: true,
             reconnect_attempts: 3,
@@ -1746,7 +1856,7 @@ mod tests {
     fn helper_capabilities_round_trip_and_describe_platform_limits() {
         let rdp = HelperCapabilities::rdp();
         assert_eq!(rdp.protocol, DesktopProtocol::Rdp);
-        assert_eq!(rdp.clipboard, cfg!(windows));
+        assert!(rdp.clipboard);
         assert!(!rdp.audio);
         assert!(rdp.server_resize);
         assert!(rdp.gateway);

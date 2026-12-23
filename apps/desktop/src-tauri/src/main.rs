@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod kube;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_quit;
@@ -309,6 +310,76 @@ fn diagnostic_timeout(timeout_ms: u64) -> Result<std::time::Duration, String> {
     Ok(std::time::Duration::from_millis(timeout_ms))
 }
 
+/// Reads the clipboard for an explicit paste. WebKitGTK denies the web
+/// clipboard API, so Linux asks GTK; other systems keep using the webview.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn clipboard_read_text(app: tauri::AppHandle) -> Result<String, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_text(move |_, text| {
+            let _ = sender.send(text.unwrap_or_default().to_owned());
+        });
+    })
+    .map_err(|error| error.to_string())?;
+    // The application that owns the clipboard may never answer.
+    tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| "The clipboard did not respond.".to_owned())
+}
+
+/// Copies text that arrived without a key press, such as from a remote desktop.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn clipboard_write_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    app.run_on_main_thread(move || {
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Runs macOS's own clipboard tools, which use the UTF-8 locale given here.
+#[cfg(target_os = "macos")]
+async fn pasteboard(program: &str, input: Option<String>) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    let run = async {
+        let mut child = tokio::process::Command::new(program)
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        // Dropping the pipe tells the tool that the text is complete.
+        if let (Some(mut stdin), Some(text)) = (child.stdin.take(), input) {
+            stdin.write_all(text.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .map_err(|_| "The clipboard did not respond.".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("The clipboard is unavailable.".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn clipboard_read_text() -> Result<String, String> {
+    pasteboard("/usr/bin/pbpaste", None).await
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn clipboard_write_text(text: String) -> Result<(), String> {
+    pasteboard("/usr/bin/pbcopy", Some(text)).await.map(|_| ())
+}
+
 #[tauri::command]
 async fn remote_desktop_start(
     app: tauri::AppHandle,
@@ -438,7 +509,7 @@ fn diagnostic_export() -> Result<String, String> {
     .map_err(|_| "could not create sanitized diagnostic export".to_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_list(store: State<'_, Mutex<SessionStore>>) -> Result<SessionListResponse, String> {
     let mut store = store
         .lock()
@@ -504,7 +575,7 @@ fn validate_session_credential_references(session: &SessionRecord) -> Result<(),
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_save(
     store: State<'_, Mutex<SessionStore>>,
     session: SessionRecord,
@@ -600,9 +671,9 @@ fn edit_saved_sessions(store: &mut SessionStore, edit: EditSavedSessions) -> Res
         .map_err(|error| error.to_string())
 }
 
-/// Switches one saved SSH profile to a vault-stored password. Only the
+/// Switches one saved SSH, RDP or VNC profile to a vault-stored password. Only the
 /// reference is written to the session file; the secret stays in the vault.
-#[tauri::command]
+#[tauri::command(async)]
 fn session_use_saved_password(
     store: State<'_, Mutex<SessionStore>>,
     id: SessionId,
@@ -619,8 +690,8 @@ fn session_use_saved_password(
         .find(|session| session.id == id)
         .cloned()
         .ok_or("The saved session no longer exists.")?;
-    if session.protocol != Protocol::Ssh {
-        return Err("Only SSH profiles can use a saved password.".into());
+    if !matches!(session.protocol, Protocol::Ssh | Protocol::Rdp | Protocol::Vnc) {
+        return Err("Only SSH, RDP and VNC profiles can use a saved password.".into());
     }
     session.auth = AuthMethod::Password {
         credential_ref: credential_ref.into(),
@@ -632,7 +703,7 @@ fn session_use_saved_password(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_edit_many(
     store: State<'_, Mutex<SessionStore>>,
     edit: EditSavedSessions,
@@ -789,7 +860,7 @@ fn save_new_host_pin(
     store.save(session).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_pin_host_key(
     store: State<'_, Mutex<SessionStore>>,
     session_id: SessionId,
@@ -801,7 +872,7 @@ fn session_pin_host_key(
     save_new_host_pin(&mut store, session_id, &host, port, fingerprint)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_delete(
     store: State<'_, Mutex<SessionStore>>,
     session_id: SessionId,
@@ -813,7 +884,7 @@ fn session_delete(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_import_openssh(
     store: State<'_, Mutex<SessionStore>>,
     payload: ImportOpenSshRequest,
@@ -838,7 +909,7 @@ struct MobaXtermPreviewRequest {
     bytes: Vec<u8>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_preview_mobaxterm(
     store: State<'_, Mutex<SessionStore>>,
     payload: MobaXtermPreviewRequest,
@@ -850,7 +921,7 @@ fn session_preview_mobaxterm(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_apply_import(
     store: State<'_, Mutex<SessionStore>>,
     decisions: Vec<ImportDecision>,
@@ -916,7 +987,7 @@ mod open_group_tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_export(store: State<'_, Mutex<SessionStore>>) -> Result<String, String> {
     store
         .lock()
@@ -925,7 +996,7 @@ fn session_export(store: State<'_, Mutex<SessionStore>>) -> Result<String, Strin
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_import(
     store: State<'_, Mutex<SessionStore>>,
     payload: ImportSessionRequest,
@@ -954,7 +1025,7 @@ async fn session_restore(
     .map_err(|_| "session recovery could not finish".to_owned())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_set_favorite(
     store: State<'_, Mutex<SessionStore>>,
     session_id: SessionId,
@@ -967,7 +1038,7 @@ fn session_set_favorite(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_touch(
     store: State<'_, Mutex<SessionStore>>,
     session_id: SessionId,
@@ -987,7 +1058,7 @@ fn settings_get(store: State<'_, Mutex<SettingsStore>>) -> Result<AppSettings, S
         .map(|store| store.get().clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn settings_save(
     store: State<'_, Mutex<SettingsStore>>,
     settings: AppSettings,
@@ -999,7 +1070,7 @@ fn settings_save(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn settings_reset(store: State<'_, Mutex<SettingsStore>>) -> Result<AppSettings, String> {
     store
         .lock()
@@ -1017,7 +1088,7 @@ fn settings_export(store: State<'_, Mutex<SettingsStore>>) -> Result<String, Str
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn settings_import(
     store: State<'_, Mutex<SettingsStore>>,
     payload: ImportSettingsRequest,
@@ -1029,7 +1100,7 @@ fn settings_import(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn audit_list(store: State<'_, Mutex<AuditStore>>) -> Result<Vec<AuditEvent>, String> {
     store
         .lock()
@@ -1039,7 +1110,7 @@ fn audit_list(store: State<'_, Mutex<AuditStore>>) -> Result<Vec<AuditEvent>, St
 
 /// Append only a typed, secret-free lifecycle fact. The request intentionally
 /// has no hostname, path, command, credential, or error-detail field.
-#[tauri::command]
+#[tauri::command(async)]
 fn audit_record(
     store: State<'_, Mutex<AuditStore>>,
     payload: AuditRecordRequest,
@@ -1051,7 +1122,7 @@ fn audit_record(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn audit_clear(store: State<'_, Mutex<AuditStore>>) -> Result<(), String> {
     store
         .lock()
@@ -1063,7 +1134,7 @@ fn audit_clear(store: State<'_, Mutex<AuditStore>>) -> Result<(), String> {
 /// Store a secret only after an explicit user action. The secret is never
 /// returned to the renderer and is owned by a zeroizing native wrapper while
 /// the platform keyring call is in progress.
-#[tauri::command]
+#[tauri::command(async)]
 fn vault_put(vault: State<'_, PlatformVault>, payload: VaultPutRequest) -> Result<String, String> {
     let credential_id =
         CredentialId::new(payload.credential_id).map_err(|error| error.to_string())?;
@@ -1079,7 +1150,7 @@ fn vault_put(vault: State<'_, PlatformVault>, payload: VaultPutRequest) -> Resul
 
 /// Delete is idempotent in the native vault and returns only the validated
 /// opaque reference, never credential material.
-#[tauri::command]
+#[tauri::command(async)]
 fn vault_delete(
     vault: State<'_, PlatformVault>,
     payload: VaultCredentialRequest,
@@ -1112,7 +1183,7 @@ fn portable_vault_status(
     portable_vault_status_for(state.inner())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn portable_vault_create(
     state: State<'_, PortableVaultState>,
     payload: PortableVaultPassphraseRequest,
@@ -1132,7 +1203,7 @@ fn portable_vault_create(
     portable_vault_status_for(state.inner())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn portable_vault_unlock(
     state: State<'_, PortableVaultState>,
     payload: PortableVaultPassphraseRequest,
@@ -1164,7 +1235,7 @@ fn portable_vault_lock(
     portable_vault_status_for(state.inner())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn portable_vault_list(state: State<'_, PortableVaultState>) -> Result<Vec<String>, String> {
     let current = state
         .vault
@@ -1176,7 +1247,7 @@ fn portable_vault_list(state: State<'_, PortableVaultState>) -> Result<Vec<Strin
         .ok_or_else(|| "portable vault is locked".to_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn portable_vault_put(
     state: State<'_, PortableVaultState>,
     payload: PortableVaultPutRequest,
@@ -1197,7 +1268,7 @@ fn portable_vault_put(
     Ok(credential_id.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn portable_vault_delete(
     state: State<'_, PortableVaultState>,
     payload: VaultCredentialRequest,
@@ -1227,7 +1298,7 @@ fn snippet_list(
         .map(|store| store.list().to_vec())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn snippet_save(
     store: State<'_, Mutex<SnippetStore>>,
     snippet: mobarust_core::SnippetRecord,
@@ -1239,7 +1310,7 @@ fn snippet_save(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn snippet_delete(
     store: State<'_, Mutex<SnippetStore>>,
     snippet_id: uuid::Uuid,
@@ -1261,7 +1332,7 @@ fn macro_list(
         .map(|store| store.list().to_vec())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn macro_save(
     store: State<'_, Mutex<MacroStore>>,
     record: mobarust_core::MacroRecord,
@@ -1273,7 +1344,7 @@ fn macro_save(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn macro_delete(store: State<'_, Mutex<MacroStore>>, macro_id: uuid::Uuid) -> Result<bool, String> {
     store
         .lock()
@@ -1282,7 +1353,7 @@ fn macro_delete(store: State<'_, Mutex<MacroStore>>, macro_id: uuid::Uuid) -> Re
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_save_ssh(
     store: State<'_, Mutex<SessionStore>>,
     payload: SaveSshSessionRequest,
@@ -1407,7 +1478,7 @@ fn session_save_ssh(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_save_serial(
     store: State<'_, Mutex<SessionStore>>,
     payload: SaveSerialSessionRequest,
@@ -1461,7 +1532,7 @@ fn session_save_serial(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_save_telnet(
     store: State<'_, Mutex<SessionStore>>,
     payload: SaveTelnetSessionRequest,
@@ -1518,7 +1589,7 @@ fn session_save_telnet(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_save_remote_desktop(
     store: State<'_, Mutex<SessionStore>>,
     payload: SaveRemoteDesktopSessionRequest,
@@ -1601,7 +1672,7 @@ fn session_save_remote_desktop(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn tools_generate_key(request: ToolKeygenRequest) -> Result<mobarust_tools::GeneratedKey, String> {
     let comment = request.comment.chars().take(120).collect::<String>();
     mobarust_tools::generate_key(request.kind, &comment, request.passphrase.as_deref())
@@ -2101,6 +2172,38 @@ fn write_new_text_file(path: &Path, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct PublicIpInfo { ip: String, country_code: String, country: String }
+
+/// Looks up this machine's public IP and country for the title bar. Plain HTTP on
+/// purpose (no TLS client is bundled); the reply is only an address and a country
+/// name, parsed strictly and never executed or stored.
+#[tauri::command]
+async fn public_ip_info() -> Result<PublicIpInfo, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let work = async {
+        let mut stream = tokio::net::TcpStream::connect(("ip-api.com", 80)).await.map_err(|e| e.to_string())?;
+        let request = "GET /json/?fields=status,country,countryCode,query HTTP/1.1\r\nHost: ip-api.com\r\nUser-Agent: mobarust\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        stream.take(16 * 1024).read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&raw);
+        let body = text.split("\r\n\r\n").nth(1).ok_or("empty reply")?;
+        let start = body.find('{').ok_or("no json")?;
+        let end = body.rfind('}').ok_or("no json")?;
+        let value: serde_json::Value = serde_json::from_str(&body[start..=end]).map_err(|e| e.to_string())?;
+        let field = |name: &str| value.get(name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let ip = field("query");
+        let country_code = field("countryCode");
+        if value.get("status").and_then(|v| v.as_str()) != Some("success") || ip.parse::<std::net::IpAddr>().is_err()
+            || country_code.len() != 2 || !country_code.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err("lookup failed".to_string());
+        }
+        Ok(PublicIpInfo { ip, country_code: country_code.to_ascii_lowercase(), country: field("country") })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(6), work).await.map_err(|_| "timed out".to_string())?
+}
+
 /// Opens a saved web page in its own browser window. The window has no label
 /// in any capability file, so the remote page gets no access to app commands.
 #[tauri::command]
@@ -2326,6 +2429,36 @@ async fn local_export_text(
         .await
         .map_err(|_| "The text export could not finish.")??;
     Ok(true)
+}
+
+/// Lets the user pick a local text/JSON file and returns its contents, or None when the
+/// picker is cancelled. Reads at most 16 MiB and refuses anything that is not UTF-8 text.
+#[tauri::command]
+async fn local_import_text(window: tauri::Window) -> Result<Option<String>, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("Choose a MobaRust export file")
+        .add_filter("JSON or text", &["json", "txt"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        use std::io::Read;
+        let handle = std::fs::File::open(&path).map_err(|_| "The file could not be opened.".to_string())?;
+        let mut bytes = Vec::new();
+        handle.take(MAX_LOCAL_TEXT_EXPORT_BYTES as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|_| "The file could not be read.".to_string())?;
+        if bytes.len() > MAX_LOCAL_TEXT_EXPORT_BYTES {
+            return Err("The file is larger than 16 MiB.".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "The file is not UTF-8 text.".to_string())
+    })
+    .await
+    .map_err(|_| "The import could not finish.".to_string())?
+    .map(Some)
 }
 
 #[cfg(test)]
@@ -2556,7 +2689,7 @@ async fn serial_reconnect(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn terminal_spawn(
     app: tauri::AppHandle,
     manager: State<'_, TerminalManager>,
@@ -2889,8 +3022,22 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            clipboard_read_text,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            clipboard_write_text,
             app_snapshot,
             browser_open,
+            public_ip_info,
+            local_import_text,
+            kube::kube_discover,
+            kube::kube_pick,
+            kube::kube_inspect,
+            kube::kube_open,
+            kube::kube_state,
+            kube::kube_namespaces,
+            kube::kube_use_context,
+            kube::kube_use_namespace,
             web_tab_open,
             web_tab_bounds,
             web_tab_close,

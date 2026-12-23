@@ -4,6 +4,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { ArrowLeftToLine } from "lucide-react";
+import { attachTerminalHighlighter } from "./terminal-highlighter";
+import { highlightSettingsFromPrefs } from "./terminal-syntax";
+import { readUiPref } from "./workspace-layout";
 import { DETACH_STORAGE_PREFIX, type DetachedInfo } from "./detached-info";
 
 function readInfo(key: string): DetachedInfo | null {
@@ -35,6 +38,7 @@ export default function DetachedTerminal({ detachedKey }: { detachedKey: string 
     const fitAddon = new FitAddon();
     terminal.loadAddon(fitAddon);
     terminal.open(host);
+    const highlighter = attachTerminalHighlighter(terminal, highlightSettingsFromPrefs(readUiPref("terminalSyntax"), readUiPref("terminalHighlightWords")));
     if (info.seed) terminal.write(info.seed.replace(/\r?\n/g, "\r\n") + "\r\n");
     const fit = () => {
       try {
@@ -69,6 +73,7 @@ export default function DetachedTerminal({ detachedKey }: { detachedKey: string 
       disposed = true;
       observer.disconnect();
       input.dispose();
+      highlighter.dispose();
       unlisteners.forEach((stop) => stop());
       terminal.dispose();
     };

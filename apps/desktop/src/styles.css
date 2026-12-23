@@ -1078,3 +1078,88 @@ body.tab-dragging { overflow: clip; touch-action: none; overscroll-behavior: non
 .connect-failure-remember { cursor: pointer; padding: 6px 8px; border: 1px solid transparent; }
 .connect-failure-remember input { flex: 0 0 auto; width: 15px; height: 15px; margin: 1px 0 0; accent-color: var(--amber); }
 .connect-failure-remember:focus-within { border-color: var(--amber); background: var(--amber-soft); color: var(--text); }
+
+.public-ip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); font: 11px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; cursor: pointer; }
+.public-ip:hover { color: var(--text); border-color: var(--line-strong); }
+.public-ip img { display: block; width: 16px; height: 12px; object-fit: cover; border-radius: 1px; }
+.public-ip-code { font-weight: 700; letter-spacing: .04em; }
+
+.menu-row { display: flex; align-items: stretch; }
+.menu-row > button:first-child { flex: 1 1 auto; min-width: 0; }
+.tab-context-menu .menu-pin { flex: 0 0 auto; width: 30px; justify-content: center; padding: 0; opacity: .45; }
+.tab-context-menu .menu-row:hover .menu-pin, .tab-context-menu .menu-pin:focus-visible, .tab-context-menu .menu-pin.pinned { opacity: 1; }
+.tab-context-menu .menu-pin.pinned { color: var(--amber); }
+.ribbon-pinned { position: relative; }
+.ribbon-pinned::after { content: ""; position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 50%; background: var(--amber); opacity: .8; }
+
+/* Terminal colouring settings */
+.highlight-words { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; margin: 12px 0 0; padding: 0; border: 0; }
+.highlight-words:disabled { opacity: .5; }
+.highlight-words legend { padding: 0 0 7px; color: var(--muted); font-size: 11.5px; }
+.highlight-word { display: flex; align-items: center; gap: 8px; width: 100%; }
+.highlight-word input, .highlight-word select { height: 32px; padding: 0 9px; border: 1px solid var(--line); border-radius: 6px; background: color-mix(in srgb, var(--shade) 52%, transparent); color: var(--text); font-family: var(--mono); font-size: 12px; }
+.highlight-word input { flex: 1; min-width: 0; }
+.highlight-swatch { flex: none; width: 12px; height: 12px; border-radius: 3px; }
+.highlight-preview { margin: 12px 0 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Shown from the click until the SSH connection is ready */
+.terminal-tab-connecting { display: flex; align-items: center; gap: 8px; padding: 0 14px; opacity: .8; cursor: progress; }
+
+/* Kubernetes sessions */
+.kube-files { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.kube-files legend { padding: 0 0 6px; color: var(--muted); font-size: 11.5px; }
+.kube-files .outline-button { margin-top: 8px; }
+.kube-dialog .kube-file { display: flex; flex-direction: row; align-items: center; gap: 9px; width: 100%; min-height: 30px; margin: 0; padding: 0 8px; border-radius: 6px; }
+.kube-dialog .kube-file:hover { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.kube-file input { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--amber); }
+.kube-file-name { flex: none; max-width: 60%; overflow: hidden; color: var(--text); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.kube-file small { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.kube-file .kube-file-error { color: var(--danger, #e5534b); }
+.kube-dialog { display: flex; flex-direction: column; gap: 14px; }
+.kube-dialog > label, .kube-pair label { display: flex; flex-direction: column; gap: 6px; min-width: 0; color: var(--muted); font-size: 12px; }
+.kube-dialog :is(label > input:not([type="checkbox"]), label > select) { width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; outline: 0; background: color-mix(in srgb, var(--shade) 52%, transparent); color: var(--text); font-size: 13px; }
+.kube-dialog :is(label > input:not([type="checkbox"]), label > select):focus-visible { border-color: var(--accent, #2f81f7); }
+.kube-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.kube-note { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.terminal-toolbar-actions .kube-chip { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; width: auto; max-width: 320px; padding: 0 8px; color: var(--text); font-size: 13px; }
+.kube-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kube-switcher { display: flex; flex-direction: column; width: min(560px, calc(100vw - 40px)); max-height: 65vh; padding: 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel, #232529); color: var(--text); }
+.kube-search { display: flex; align-items: center; gap: 9px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; }
+.kube-search input { flex: 1; min-width: 0; height: 36px; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 14px; }
+.kube-search:focus-within { border-color: var(--accent, #2f81f7); }
+.kube-lists { display: flex; gap: 14px; min-height: 0; margin-top: 10px; overflow: hidden; }
+.kube-lists section { flex: 1; min-width: 0; overflow-y: auto; }
+.kube-lists h3 { margin: 0 0 4px; padding: 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.kube-lists h3 small { font-weight: 400; }
+.kube-lists button { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font-size: 13px; text-align: left; overflow-wrap: anywhere; }
+.kube-lists button:hover:not(:disabled), .kube-lists button:focus-visible { background: color-mix(in srgb, var(--accent, #2f81f7) 18%, transparent); }
+.kube-lists button[aria-pressed="true"] { font-weight: 600; }
+.kube-check { flex: none; width: 14px; color: var(--mint); }
+.kube-foot { margin: 10px 0 0; padding: 8px 8px 0; border-top: 1px solid var(--line); }
+
+/* Remote desktop: a bar above the picture, which slides away in full screen */
+.remote-desktop-frame { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; background: var(--shade); }
+.remote-desktop-frame .remote-desktop-viewport { flex: 1; height: auto; }
+.remote-desktop-bar { display: flex; flex: none; align-items: center; gap: 10px; min-height: 32px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); background: var(--panel-raised); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; }
+.remote-desktop-bar strong { color: var(--text); font-weight: 600; }
+.remote-desktop-bar > div { display: flex; gap: 2px; margin-left: auto; }
+.remote-desktop-bar button { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font-size: 12px; }
+.remote-desktop-bar button:hover:not(:disabled), .remote-desktop-bar button:focus-visible { background: color-mix(in srgb, var(--text) 10%, transparent); }
+.remote-desktop-bar button:disabled { opacity: .45; }
+.remote-desktop-bar button[aria-pressed="false"] { color: var(--muted); }
+.remote-desktop-canvas:focus { box-shadow: none; }
+.remote-desktop-frame:fullscreen .remote-desktop-bar { position: absolute; z-index: 2; top: 0; left: 50%; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 9px 9px; opacity: .25; transform: translate(-50%, calc(-100% + 5px)); transition: transform .16s ease-out, opacity .16s; }
+.remote-desktop-frame:fullscreen .remote-desktop-bar:is(:hover, :focus-within) { opacity: 1; transform: translate(-50%, 0); }
+@media (prefers-reduced-motion: reduce) { .remote-desktop-frame:fullscreen .remote-desktop-bar { transition: none; } }
+
+/* Light mode: these labels were white on a pale background */
+.app-shell.theme-light .terminal-tab.selected :is(.terminal-tab-select, .terminal-tab-select::before, .terminal-tab-close) { color: var(--text); }
+.app-shell.theme-light .terminal-tab.selected .terminal-tab-select::before { color: var(--text); }
+.app-shell.theme-light .new-button, .app-shell.theme-light .new-button .shortcut { color: var(--text); }
+
+/* One colour per session type, next to its own icon */
+.session-icon.type-rdp svg { color: #74b3ef; }
+.session-icon.type-vnc svg { color: #4cc38a; }
+.session-icon.type-k8s svg { color: #5b8def; }
+.session-icon.type-telnet svg { color: #c792ea; }
+.session-icon.type-serial svg { color: #f0883e; }

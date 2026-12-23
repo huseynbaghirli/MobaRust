@@ -45,16 +45,6 @@ export type RemoteDesktopProfileParseResult =
   | { ok: true; profile: RemoteDesktopProfileValue }
   | { ok: false; error: string };
 
-/**
- * The pinned RDP candidate has a native OS clipboard backend only on Windows.
- * VNC's helper exposes a negotiated text channel separately. Keep the RDP
- * platform decision in a small, testable helper so forms do not offer an action
- * that the native helper will reject on macOS or Linux.
- */
-export function supportsNativeRdpClipboard(platform: string | undefined = typeof navigator === "undefined" ? undefined : navigator.platform): boolean {
-  return typeof platform === "string" && /^win/i.test(platform);
-}
-
 /** Allow resize only after the native helper explicitly advertises it. */
 export function remoteDesktopCanResize(
   protocol: "rdp" | "vnc",

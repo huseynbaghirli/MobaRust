@@ -52,6 +52,10 @@ pub struct RemoteDesktopConnectRequest {
     #[serde(default)]
     pub allow_insecure_vnc: bool,
     #[serde(default)]
+    pub trusted_certificate: Option<String>,
+    #[serde(default = "default_desktop_scale")]
+    pub desktop_scale: u16,
+    #[serde(default)]
     pub audio_enabled: bool,
     #[serde(default)]
     pub clipboard_enabled: bool,
@@ -251,6 +255,8 @@ impl RemoteDesktopManager {
             clipboard_enabled: request.clipboard_enabled,
             vnc_quality: request.vnc_quality,
             allow_insecure_vnc: request.allow_insecure_vnc,
+            trusted_certificate: request.trusted_certificate,
+            desktop_scale: request.desktop_scale,
             credential_ref: credential_id,
             reconnect_enabled: request.reconnect_enabled,
             reconnect_attempts: request.reconnect_attempts,
@@ -528,9 +534,6 @@ pub(crate) fn validate_request(request: &RemoteDesktopConnectRequest) -> Result<
     if request.audio_enabled {
         return Err("remote desktop audio redirection is not enabled in this helper".into());
     }
-    if request.protocol == DesktopProtocol::Rdp && request.clipboard_enabled && !cfg!(windows) {
-        return Err("RDP clipboard redirection requires the native Windows backend".into());
-    }
     if request.color_depth == 0 {
         return Err("remote desktop color depth is invalid".into());
     }
@@ -574,6 +577,10 @@ fn is_loopback_ip_literal(value: &str) -> bool {
         .parse::<std::net::IpAddr>()
         .map(|address| address.is_loopback())
         .unwrap_or(false)
+}
+
+fn default_desktop_scale() -> u16 {
+    100
 }
 
 fn default_color_depth() -> u16 {
@@ -1640,6 +1647,8 @@ mod tests {
             clipboard_enabled: false,
             vnc_quality: "balanced".into(),
             allow_insecure_vnc: false,
+            trusted_certificate: None,
+            desktop_scale: 100,
             reconnect_enabled: true,
             reconnect_attempts: DEFAULT_REMOTE_DESKTOP_RECONNECT_ATTEMPTS,
         }
@@ -1842,13 +1851,11 @@ mod tests {
         assert!(error.contains("audio"));
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn parent_boundary_rejects_rdp_clipboard_before_helper_launch() {
+    fn parent_boundary_accepts_rdp_clipboard_on_every_platform() {
         let mut request = request(DesktopProtocol::Rdp, "Administrator");
         request.clipboard_enabled = true;
-        let error = validate_request(&request).unwrap_err();
-        assert!(error.contains("Windows"));
+        assert!(validate_request(&request).is_ok());
     }
 
     #[test]

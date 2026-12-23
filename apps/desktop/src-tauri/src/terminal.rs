@@ -210,9 +210,35 @@ impl TerminalManager {
                 environment,
                 startup_command,
             } => {
+                let environment = crate::kube::checked_environment(&app, environment);
                 let explicit = !matches!(shell, LocalShell::Default);
+                #[cfg(windows)]
+                let kubernetes = if explicit {
+                    None
+                } else {
+                    crate::kube::powershell_arguments(&environment)
+                };
+                #[cfg(windows)]
+                let shell = if kubernetes.is_some() {
+                    LocalShell::PowerShell
+                } else {
+                    shell
+                };
                 let shell = shell_command(shell)?;
                 let mut command = portable_pty::CommandBuilder::new(&shell);
+                #[cfg(windows)]
+                if let Some(arguments) = kubernetes {
+                    command.args(arguments);
+                }
+                #[cfg(not(windows))]
+                if let Some((arguments, variables)) =
+                    crate::kube::shell_setup(&shell, &environment)
+                {
+                    command.args(arguments);
+                    for (name, value) in variables {
+                        command.env(name, value);
+                    }
+                }
                 // Otherwise $SHELL still names the login shell in a chosen one.
                 if explicit
                     && !cfg!(target_os = "windows")
@@ -226,6 +252,9 @@ impl TerminalManager {
                 // Without a directory, portable-pty starts in the home folder.
                 if let Some(cwd) = cwd {
                     command.cwd(expand_home(&cwd));
+                }
+                if let Some(path) = crate::kube::path_with_helpers(&environment) {
+                    command.env("PATH", path);
                 }
                 for (name, value) in environment {
                     command.env(name, value);
@@ -624,6 +653,7 @@ pub async fn list_wsl_distributions() -> Result<Vec<String>, TerminalError> {
             Duration::from_secs(3),
             Command::new("wsl.exe")
                 .args(["--list", "--quiet"])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())

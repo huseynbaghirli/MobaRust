@@ -363,12 +363,16 @@ async fn run_diagnostic_command(
     timeout: Duration,
     cancellation: &mut watch::Receiver<bool>,
 ) -> Result<Output, NetworkDiagnosticError> {
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let child = command
         .spawn()
         .map_err(|_| NetworkDiagnosticError::Process)?;
     let mut output = Box::pin(read_bounded_command_output(child));

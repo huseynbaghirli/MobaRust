@@ -8,13 +8,20 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+};
 use ironrdp_server::{
+    CliprdrServerFactory, ServerEventSender,
     BitmapUpdate, ConnectionHandler, Credentials, DesktopSize, DisplayUpdate, PostConnectionAction,
     RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent,
     TlsIdentityCtx,
 };
 use mobarust_remote_desktop::{
-    DisplaySize, HelperCommand, HelperCredential, HelperEvent, HelperState, WIRE_VERSION,
+    DesktopProtocol, DisplaySize, HelperCommand, HelperCredential, HelperEvent,
+    HelperLaunchConfig, HelperState, HelperSupervisor, WIRE_VERSION,
     decode_event_frame, encode_command_frame, encode_credential_frame, read_frame,
     write_frame_with_timeout,
 };
@@ -90,10 +97,26 @@ impl ConnectionHandler for StopAfterDisconnect {
     }
 }
 
+struct CountDisconnects(Arc<StdMutex<u32>>);
+
+impl ConnectionHandler for CountDisconnects {
+    fn on_disconnected(
+        &mut self,
+        _peer: SocketAddr,
+        _duration: Duration,
+        _error: Option<&anyhow::Error>,
+    ) -> PostConnectionAction {
+        *self.0.lock().unwrap() += 1;
+        PostConnectionAction::Continue
+    }
+}
+
 struct FixtureDisplay {
     size: DesktopSize,
     updates: VecDeque<mpsc::Receiver<DisplayUpdate>>,
     layouts: Arc<StdMutex<Vec<(u32, u32)>>>,
+    /// When set, the server applies a requested size as Windows does.
+    resized: Option<mpsc::Sender<DisplayUpdate>>,
 }
 
 struct FixtureDisplayUpdates {
@@ -123,6 +146,14 @@ impl RdpServerDisplay for FixtureDisplay {
 
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
         if let Some(monitor) = layout.monitors().first() {
+            let (width, height) = monitor.dimensions();
+            if let Some(resized) = &self.resized {
+                let size = DesktopSize {
+                    width: u16::try_from(width).expect("fixture width"),
+                    height: u16::try_from(height).expect("fixture height"),
+                };
+                let _ = resized.try_send(DisplayUpdate::Resize(size));
+            }
             self.layouts
                 .lock()
                 .expect("fixture layout mutex poisoned")
@@ -333,6 +364,7 @@ async fn real_helper_controls_a_real_loopback_rdp_server() {
                     },
                     updates: VecDeque::from([display_rx]),
                     layouts: Arc::clone(&layouts),
+                    resized: None,
                 })
                 .with_connection_handler(Some(Box::new(StopAfterDisconnect::new(1))))
                 .build();
@@ -598,6 +630,7 @@ async fn real_helper_reconnects_after_real_loopback_server_loss() {
                     },
                     updates: VecDeque::from([first_receiver, second_receiver]),
                     layouts: Arc::new(StdMutex::new(Vec::new())),
+                    resized: None,
                 })
                 .with_connection_handler(Some(Box::new(StopAfterDisconnect::new(2))))
                 .build();
@@ -852,6 +885,7 @@ async fn real_helper_reports_rejected_credentials_from_real_loopback_server() {
                     },
                     updates: VecDeque::from([display_receiver]),
                     layouts: Arc::new(StdMutex::new(Vec::new())),
+                    resized: None,
                 })
                 .with_connection_handler(Some(Box::new(StopAfterDisconnect::new(1))))
                 .build();
@@ -976,6 +1010,313 @@ async fn real_helper_reports_rejected_credentials_from_real_loopback_server() {
                 server_result.is_ok(),
                 "RDP rejected-credentials fixture server failed: {server_result:?}"
             );
+        })
+        .await;
+}
+
+/// Starts the helper exactly as the application does.
+async fn launch_like_application(port: u16, trusted: Option<String>) -> HelperSupervisor {
+    let display = DisplaySize {
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    let config = HelperLaunchConfig {
+        program: env!("CARGO_BIN_EXE_mobarust-rdp-helper").into(),
+        protocol: DesktopProtocol::Rdp,
+        host: "127.0.0.1".into(),
+        port,
+        username: FIXTURE_USER.into(),
+        domain: Some(FIXTURE_DOMAIN.into()),
+        gateway_endpoint: None,
+        gateway_username: None,
+        gateway_credential_ref: None,
+        display,
+        color_depth: 32,
+        audio_enabled: false,
+        clipboard_enabled: true,
+        vnc_quality: "balanced".into(),
+        allow_insecure_vnc: false,
+        trusted_certificate: trusted,
+        desktop_scale: 125,
+        credential_ref: "fixture".into(),
+        reconnect_enabled: false,
+        reconnect_attempts: 0,
+    };
+    let mut helper = HelperSupervisor::spawn(&config).expect("spawn the helper");
+    helper
+        .send_command(&HelperCommand::Start {
+            protocol: DesktopProtocol::Rdp,
+            display,
+        })
+        .await
+        .expect("send start");
+    helper
+        .send_credentials(&HelperCredential::new(FIXTURE_PASSWORD))
+        .await
+        .expect("send credential");
+    helper
+}
+
+/// Returns the first event `pick` accepts, or the diagnostic a user would see.
+async fn wait_for<T>(
+    helper: &mut HelperSupervisor,
+    mut pick: impl FnMut(HelperEvent) -> Option<T>,
+) -> Result<T, String> {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match helper.read_event().await.expect("read helper event") {
+                Some(HelperEvent::Diagnostic { message, .. }) => return Err(message),
+                Some(event) => {
+                    if let Some(found) = pick(event) {
+                        return Ok(found);
+                    }
+                }
+                None => return Err("helper exited".into()),
+            }
+        }
+    })
+    .await
+    .expect("helper produced no result")
+}
+
+fn frame_size(event: HelperEvent) -> Option<(u16, u16)> {
+    match event {
+        HelperEvent::Framebuffer { width, height, .. } => Some((width, height)),
+        _ => None,
+    }
+}
+
+type ServerSender = Arc<StdMutex<Option<mpsc::UnboundedSender<ServerEvent>>>>;
+
+/// The server side of the clipboard: copies one text and records what the
+/// client offers.
+#[derive(Clone, Debug)]
+struct ServerClipboard {
+    sender: ServerSender,
+    pasted: Arc<StdMutex<Vec<String>>>,
+}
+
+const SERVER_TEXT: &str = "serverdən ə\r\nikinci sətir";
+
+impl ServerClipboard {
+    fn send(&self, message: ClipboardMessage) {
+        let sender = self.sender.lock().unwrap();
+        let _ = sender
+            .as_ref()
+            .expect("server sender")
+            .send(ServerEvent::Clipboard(message));
+    }
+}
+
+ironrdp_core::impl_as_any!(ServerClipboard);
+
+impl CliprdrBackend for ServerClipboard {
+    fn temporary_directory(&self) -> &str {
+        ".cliprdr"
+    }
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::empty()
+    }
+    fn on_ready(&mut self) {}
+    fn on_request_format_list(&mut self) {}
+    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+    fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
+        if !formats.is_empty() {
+            self.send(ClipboardMessage::SendInitiatePaste(
+                ClipboardFormatId::CF_UNICODETEXT,
+            ));
+        }
+    }
+    fn on_format_data_request(&mut self, _: FormatDataRequest) {
+        self.send(ClipboardMessage::SendFormatData(
+            FormatDataResponse::new_unicode_string(SERVER_TEXT),
+        ));
+    }
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if let Ok(text) = response.to_unicode_string() {
+            self.pasted.lock().unwrap().push(text);
+        }
+    }
+    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _: LockDataId) {}
+    fn on_unlock(&mut self, _: LockDataId) {}
+}
+
+impl CliprdrBackendFactory for ServerClipboard {
+    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(self.clone())
+    }
+}
+
+impl ServerEventSender for ServerClipboard {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        *self.sender.lock().unwrap() = Some(sender);
+    }
+}
+
+impl CliprdrServerFactory for ServerClipboard {}
+
+/// A default Windows host: self-signed certificate and nothing newer than
+/// TLS 1.2, reached through the application's own launch path.
+#[tokio::test(flavor = "current_thread")]
+async fn application_session_pins_the_certificate_and_shares_clipboard_and_mouse() {
+    use ironrdp_server::tokio_rustls::{TlsAcceptor, rustls};
+
+    let _test_lock = LOCAL_RDP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let fixture = fixture_directory();
+            let (certificate, private_key, _) = create_fixture_identity(&fixture.0);
+            let identity = TlsIdentityCtx::init_from_paths(&certificate, &private_key)
+                .expect("load the fixture identity");
+            let tls12 = rustls::ServerConfig::builder_with_protocol_versions(&[
+                &rustls::version::TLS12,
+            ])
+            .with_no_client_auth()
+            .with_single_cert(identity.certs.clone(), identity.priv_key.clone_key())
+            .expect("build the TLS 1.2 fixture");
+            let (display_tx, display_rx) = mpsc::channel(8);
+            display_tx
+                .send(DisplayUpdate::Bitmap(fixture_bitmap([0xff, 0x19, 0x4d, 0x74])))
+                .await
+                .expect("queue the first frame");
+            // The server opens a second stream after it changed its size.
+            let (_resized_tx, resized_rx) = queued_bitmap([0xff, 0x80, 0x20, 0x10]).await;
+            let disconnects = Arc::new(StdMutex::new(0));
+            let input_events = Arc::new(StdMutex::new(Vec::new()));
+            let clipboard = ServerClipboard {
+                sender: Arc::default(),
+                pasted: Arc::default(),
+            };
+            let mut server = RdpServer::builder()
+                .with_addr(([127, 0, 0, 1], 0))
+                .with_hybrid(
+                    TlsAcceptor::from(Arc::new(tls12)),
+                    identity.pub_key.clone(),
+                )
+                .with_input_handler(RecordingInputHandler {
+                    events: Arc::clone(&input_events),
+                })
+                .with_display_handler(FixtureDisplay {
+                    size: DesktopSize {
+                        width: WIDTH,
+                        height: HEIGHT,
+                    },
+                    updates: VecDeque::from([display_rx, resized_rx]),
+                    layouts: Arc::new(StdMutex::new(Vec::new())),
+                    resized: Some(display_tx.clone()),
+                })
+                .with_connection_handler(Some(Box::new(CountDisconnects(Arc::clone(
+                    &disconnects,
+                )))))
+                .with_cliprdr_factory(Some(Box::new(clipboard.clone())))
+                .build();
+            server.set_credentials(Some(Credentials {
+                username: FIXTURE_USER.to_owned(),
+                password: FIXTURE_PASSWORD.to_owned(),
+                domain: Some(FIXTURE_DOMAIN.to_owned()),
+            }));
+            let server_events = server.event_sender().clone();
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let port = server_port(&server_events).await;
+
+            // Unknown certificate: refused, with its fingerprint. Repeated
+            // because the reason once lost a race with the task exit.
+            let mut fingerprint = String::new();
+            for _ in 0..8 {
+                let mut helper = launch_like_application(port, None).await;
+                let message = wait_for(&mut helper, frame_size).await.unwrap_err();
+                fingerprint = message
+                    .strip_prefix("The RDP server certificate is not trusted (SHA-256 ")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .unwrap_or_else(|| panic!("unexpected message: {message}"))
+                    .to_owned();
+                let _ = helper.stop(Duration::from_millis(200)).await;
+            }
+            assert_eq!(fingerprint.len(), 64);
+            // Approving another certificate does not help.
+            let mut helper = launch_like_application(port, Some("00".repeat(32))).await;
+            assert!(wait_for(&mut helper, frame_size).await.is_err());
+            let _ = helper.stop(Duration::from_millis(200)).await;
+
+            // The approved one connects and shows the desktop.
+            let mut helper = launch_like_application(port, Some(fingerprint)).await;
+            assert_eq!(
+                wait_for(&mut helper, frame_size).await,
+                Ok((WIDTH, HEIGHT))
+            );
+
+            // A new size keeps the same connection, so nobody signs in again.
+            let disconnects_before = *disconnects.lock().unwrap();
+            helper
+                .send_command(&HelperCommand::Resize {
+                    display: DisplaySize {
+                        width: RESIZED_WIDTH,
+                        height: RESIZED_HEIGHT,
+                    },
+                })
+                .await
+                .expect("send a new size");
+            let resized = wait_for(&mut helper, |event| {
+                assert!(
+                    !matches!(
+                        event,
+                        HelperEvent::State {
+                            state: HelperState::Reconnecting | HelperState::Starting
+                        }
+                    ),
+                    "a new size must not reconnect"
+                );
+                frame_size(event).filter(|size| *size != (WIDTH, HEIGHT))
+            })
+            .await;
+            assert_eq!(resized, Ok((RESIZED_WIDTH, RESIZED_HEIGHT)));
+            assert_eq!(*disconnects.lock().unwrap(), disconnects_before);
+
+            // Server to client.
+            clipboard.send(ClipboardMessage::SendInitiateCopy(vec![
+                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ]));
+            let received = wait_for(&mut helper, |event| match event {
+                HelperEvent::Clipboard { text } => Some(text.to_string()),
+                _ => None,
+            })
+            .await;
+            assert_eq!(received.as_deref(), Ok(SERVER_TEXT));
+
+            // Client to server, and mouse movement without a pressed button.
+            helper
+                .send_command(&HelperCommand::Clipboard {
+                    text: "client ş\nline two".to_owned().into(),
+                })
+                .await
+                .expect("send clipboard text");
+            helper
+                .send_command(&HelperCommand::Pointer {
+                    x: 12,
+                    y: 34,
+                    buttons: 0,
+                })
+                .await
+                .expect("send mouse move");
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let pasted = clipboard.pasted.lock().unwrap().clone();
+                    let moved = input_events.lock().unwrap().contains(&InputKind::Mouse);
+                    if moved && pasted == ["client ş\r\nline two"] {
+                        break;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the server did not receive the clipboard text and mouse move");
+            let _ = helper.stop(Duration::from_millis(200)).await;
+            server_task.abort();
         })
         .await;
 }

@@ -25,8 +25,6 @@ import {
   remoteDesktopCanResize,
   remoteDesktopCanReceiveClipboard,
   remoteDesktopCanSendClipboard,
-  remoteDesktopTransportLabel,
-  supportsNativeRdpClipboard,
 } from "./remote-desktop-profile";
 import { formatSessionEnvironment, parseSessionEnvironment } from "./session-environment";
 import { createTerminalHttpLinkProvider } from "./terminal-links";
@@ -49,7 +47,9 @@ import { isRemoteMonitorRefreshInterval, REMOTE_MONITOR_REFRESH_INTERVALS } from
 import { remoteChildPath, remoteParentPath } from "./remote-path";
 import { fileBadge, opensAsText, runsCodeWhenOpened } from "./file-types";
 import { TerminalContextMenu } from "./TerminalContextMenu";
-import { highlightLine, isSyntaxMode, type SyntaxMode } from "./terminal-syntax";
+import { cleanHighlightWords, highlightSettingsFromPrefs, type HighlightSettings, type SyntaxMode } from "./terminal-syntax";
+import { attachTerminalHighlighter } from "./terminal-highlighter";
+import { HighlightSettingsFields } from "./HighlightSettingsFields";
 import { ExportSessionsDialog, type ExportChoice } from "./ExportSessionsDialog";
 import { stripUsernames } from "./export-options";
 import { ConnectFailureDialog, ErrorDialog } from "./ConnectFailureDialog";
@@ -133,6 +133,7 @@ import {
   Settings2,
   ShieldAlert,
   ShieldCheck,
+  ShipWheel,
   Star,
   Square,
   Sun,
@@ -144,10 +145,18 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { ArrowLeftToLine, SquarePen, TextCursorInput } from "lucide-react";
+import { PublicIpBadge } from "./PublicIpBadge";
+import { Binary, GitCompare, KeySquare, PinOff, Power, Radar, ScrollText, Zap } from "lucide-react";
+import { parsePinnedTools, togglePinnedTool, type ToolId } from "./tool-pins";
 import { normalizeWebUrl, type WebBookmark } from "./web-bookmarks";
 import { addWebBookmark, useWebBookmarks } from "./use-web-bookmarks";
 import { WebTabPane } from "./WebTabPane";
 import { WebSessionDialog } from "./WebSessionDialog";
+import { KubeSessionDialog, type KubeDraft } from "./KubeSessionDialog";
+import { KubeSwitcher } from "./KubeSwitcher";
+import { SessionTypeIcon } from "./SessionTypeIcon";
+import { CTRL_ALT_DEL, isFingerprint, isSwitch, parseHostMap, rejectedCertificate, remoteDesktopScale, shortFingerprint, withHost, type RemoteCursor } from "./remote-desktop-session";
+import { kubeconfigOfTab, kubeDetails, kubeEnvironment, otherVariables } from "./kube-session";
 import { DETACH_STORAGE_PREFIX, detachKey, type DetachedInfo } from "./detached-info";
 
 type View = "terminal" | "files" | "tunnels" | "monitor" | "diagnostics" | "transfers" | "audit";
@@ -254,6 +263,9 @@ type RemoteDesktopConnectRequest = {
   clipboardEnabled: boolean;
   vncQuality: "balanced" | "low-latency" | "low-bandwidth";
   allowInsecureVnc: boolean;
+  /** RDP only: SHA-256 of a certificate the user approved although no authority signed it. */
+  trustedCertificate?: string;
+  desktopScale?: number;
   reconnectEnabled: boolean;
   reconnectAttempts: number;
 };
@@ -281,6 +293,7 @@ type RemoteDesktopEvent =
     | { event: "state"; payload: { state: "created" | "starting" | "ready" | "active" | "reconnecting" | "stopping" | "stopped" | "crashed" | "failed" } }
     | { event: "framebuffer"; payload: { width: number; height: number; generation: number } }
     | { event: "clipboard"; payload: { text: string } }
+    | { event: "cursor"; payload: { shape: RemoteCursor } }
     | { event: "diagnostic"; payload: { level: string; message: string } };
 
 
@@ -310,7 +323,7 @@ type SerialSessionEvent = {
 };
 
 type TerminalPasteSource = string | (() => Promise<string>);
-type TerminalPreferences = TerminalAppearance & { rightClickPaste: boolean };
+type TerminalPreferences = TerminalAppearance & { rightClickPaste: boolean; highlight: HighlightSettings };
 
 type TerminalViewportProps = {
   label: string;
@@ -328,6 +341,7 @@ type TerminalViewportProps = {
   copyOnSelect: boolean;
   confirmMultilinePaste: boolean;
   rightClickPaste: boolean;
+  highlight: HighlightSettings;
   onStatusChange: (workspaceId: string, status: TerminalStatus) => void;
   onNativeTerminalId: (workspaceId: string, terminalId: string | null) => void;
   onInput: (workspaceId: string, terminalId: string, data: string, fromUser: boolean | undefined) => void;
@@ -803,8 +817,19 @@ function quickActions(keyboard: AppSettings["keyboard"]): Array<{ label: string;
   ];
 }
 
+const isLinuxApp = () => IS_TAURI && navigator.platform.includes("Linux");
+// WebKit denies pages the clipboard on Linux and asks for every read on macOS,
+// so both use it natively.
+const usesNativeClipboard = () => isLinuxApp() || (IS_TAURI && navigator.platform.startsWith("Mac"));
+
+async function writeClipboardText(text: string): Promise<void> {
+  if (usesNativeClipboard()) await invoke("clipboard_write_text", { text });
+  else await navigator.clipboard.writeText(text);
+}
+
 async function readClipboardText(): Promise<string> {
   try {
+    if (usesNativeClipboard()) return await invoke<string>("clipboard_read_text");
     return await navigator.clipboard.readText();
   } catch {
     throw new Error("Clipboard text is unavailable. Use the keyboard paste shortcut.");
@@ -818,7 +843,7 @@ function auditProtocol(protocol: string | null | undefined): AuditProtocol | nul
     : null;
 }
 
-function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessionId, remoteProtocol, localTarget, fontSize, fontFamily, scrollbackLines, cursorBlink, copyOnSelect, confirmMultilinePaste, rightClickPaste, onStatusChange, onNativeTerminalId, onInput, onTerminalPaste, onTerminalReady, onTerminalDisposed, onSearchResults, onTitleChange, onBell }: TerminalViewportProps) {
+function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessionId, remoteProtocol, localTarget, fontSize, fontFamily, scrollbackLines, cursorBlink, copyOnSelect, confirmMultilinePaste, rightClickPaste, highlight, onStatusChange, onNativeTerminalId, onInput, onTerminalPaste, onTerminalReady, onTerminalDisposed, onSearchResults, onTitleChange, onBell }: TerminalViewportProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalIdRef = useRef<string | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -826,6 +851,9 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
   const fitTerminalRef = useRef<(() => void) | null>(null);
   const confirmMultilinePasteRef = useRef(confirmMultilinePaste);
   const rightClickPasteRef = useRef(rightClickPaste);
+  const highlightRef = useRef(highlight);
+  const highlighterRef = useRef<ReturnType<typeof attachTerminalHighlighter> | null>(null);
+  useEffect(() => { highlightRef.current = highlight; highlighterRef.current?.configure(highlight); }, [highlight]);
   const copyOnSelectRef = useRef(copyOnSelect);
   useEffect(() => { copyOnSelectRef.current = copyOnSelect; }, [copyOnSelect]);
 
@@ -900,10 +928,15 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
     ));
     onTerminalReady(workspaceId, terminal, searchAddon);
 
+    let sentSize = "";
     const fit = () => {
-      if (host.clientWidth > 0 && host.clientHeight > 0) fitAddon.fit();
+      // A hidden tab has no size of its own; it is fitted when it is shown again.
+      if (host.clientWidth === 0 || host.clientHeight === 0) return;
+      fitAddon.fit();
       const terminalId = terminalIdRef.current;
-      if (IS_TAURI && terminalId && remoteProtocol !== "serial") {
+      const size = `${terminalId}:${terminal.cols}x${terminal.rows}`;
+      if (IS_TAURI && terminalId && remoteProtocol !== "serial" && size !== sentSize) {
+        sentSize = size;
         const resizeCommand = remoteProtocol === "ssh" ? "ssh_resize" : remoteProtocol === "telnet" ? "telnet_resize" : "terminal_resize";
         void invoke(resizeCommand, {
           terminalId,
@@ -954,45 +987,8 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
       void onTerminalPaste(workspaceId, terminalIdRef.current, readClipboardText, confirmMultilinePasteRef.current);
     };
     host.addEventListener("contextmenu", onContextMenu, true);
-    let syntaxMode: SyntaxMode = isSyntaxMode(readUiPref("terminalSyntax")) ? readUiPref("terminalSyntax") as SyntaxMode : "default";
-    const syntaxLines = new Map<number, { text: string; marks: { dispose(): void }[] }>();
-    let syntaxTimer: number | undefined;
-    const clearSyntax = () => { syntaxLines.forEach((entry) => entry.marks.forEach((mark) => mark.dispose())); syntaxLines.clear(); };
-    const paintSyntax = () => {
-      if (disposed) return;
-      const buffer = terminal.buffer.active;
-      if (syntaxMode === "default" || buffer.type !== "normal") { clearSyntax(); return; }
-      for (let row = 0; row < terminal.rows; row += 1) {
-        const absolute = buffer.viewportY + row;
-        const text = buffer.getLine(absolute)?.translateToString(true) ?? "";
-        const previous = syntaxLines.get(absolute);
-        if (previous?.text === text) continue;
-        previous?.marks.forEach((mark) => mark.dispose());
-        const marks: { dispose(): void }[] = [];
-        const marker = text.trim() ? terminal.registerMarker(absolute - (buffer.baseY + buffer.cursorY)) : undefined;
-        if (marker) {
-          marks.push(marker);
-          for (const span of highlightLine(text, syntaxMode)) {
-            const decoration = terminal.registerDecoration({ marker, x: span.start, width: span.end - span.start, foregroundColor: span.color });
-            if (decoration) marks.push(decoration);
-          }
-        }
-        syntaxLines.set(absolute, { text, marks });
-      }
-      if (syntaxLines.size > 4000) [...syntaxLines.keys()].slice(0, 2000).forEach((key) => { syntaxLines.get(key)?.marks.forEach((mark) => mark.dispose()); syntaxLines.delete(key); });
-    };
-    const scheduleSyntax = () => { if (syntaxTimer === undefined) syntaxTimer = window.setTimeout(() => { syntaxTimer = undefined; paintSyntax(); }, 90); };
-    const syntaxWrite = terminal.onWriteParsed(scheduleSyntax);
-    const syntaxScroll = terminal.onScroll(scheduleSyntax);
-    const onSyntaxChange = (event: Event) => {
-      const detail = (event as CustomEvent<{ id: string; mode: SyntaxMode }>).detail;
-      if (detail.id !== workspaceId) return;
-      syntaxMode = detail.mode;
-      clearSyntax();
-      scheduleSyntax();
-    };
-    window.addEventListener("mobarust-terminal-syntax", onSyntaxChange);
-    scheduleSyntax();
+    const highlighter = attachTerminalHighlighter(terminal, highlightRef.current);
+    highlighterRef.current = highlighter;
 
     const boot = async () => {
       onStatusChange(workspaceId, "starting");
@@ -1016,9 +1012,11 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
           if (state === "connected") {
             hasReportedRemoteError = false;
             onStatusChange(workspaceId, "connected");
+            fit();
           } else if (state === "reconnecting") {
             reportStateError("reconnecting", error);
             if (!error) hasReportedRemoteError = false;
+            sentSize = "";
             onStatusChange(workspaceId, "reconnecting");
           } else if (state === "failed") {
             reportStateError("failed", error);
@@ -1123,11 +1121,8 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
       terminalLinks.dispose();
       host.removeEventListener("paste", onPaste, true);
       host.removeEventListener("contextmenu", onContextMenu, true);
-      window.removeEventListener("mobarust-terminal-syntax", onSyntaxChange);
-      syntaxWrite.dispose();
-      syntaxScroll.dispose();
-      if (syntaxTimer !== undefined) window.clearTimeout(syntaxTimer);
-      clearSyntax();
+      highlighter.dispose();
+      highlighterRef.current = null;
       resizeObserver.disconnect();
       fitTerminalRef.current = null;
       window.cancelAnimationFrame(initialFitFrame);
@@ -1153,6 +1148,21 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
   return <div className="terminal-host" ref={hostRef} role="group" aria-label={`${label} · ${remoteProtocol ? remoteProtocol.toUpperCase() : "local"} terminal`} />;
 }
 
+/** Builds a CSS cursor from the server's image, sized for the local display. */
+function remoteCursorStyle(shape: RemoteCursor): string {
+  if (shape.kind === "hidden") return "none";
+  if (shape.kind === "default") return "default";
+  const canvas = document.createElement("canvas");
+  canvas.width = shape.width;
+  canvas.height = shape.height;
+  canvas.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(shape.rgba), shape.width, shape.height), 0, 0);
+  const ratio = Math.max(1, window.devicePixelRatio || 1);
+  const url = `url("${canvas.toDataURL()}")`;
+  const scaled = `image-set(${url} ${ratio}x) ${Math.floor(shape.hotspotX / ratio)} ${Math.floor(shape.hotspotY / ratio)}, default`;
+  // WebKit has no scaled cursors, so there the image keeps its own size.
+  return CSS.supports("cursor", scaled) ? scaled : `${url} ${shape.hotspotX} ${shape.hotspotY}, default`;
+}
+
 function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChange, onNativeTerminalId }: {
   workspaceId: string;
   instanceKey: number;
@@ -1164,12 +1174,18 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionIdRef = useRef<string | null>(null);
   const capabilitiesRef = useRef<RemoteDesktopCapabilities | null>(null);
-  const [capabilities, setCapabilities] = useState<RemoteDesktopCapabilities | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState({ width: request.width, height: request.height });
   const [remoteClipboard, setRemoteClipboard] = useState<string | null>(null);
   const [clipboardCopied, setClipboardCopied] = useState(false);
   const [connectAttempt, setConnectAttempt] = useState(0);
+  const hostKey = `${request.host}:${request.port}`;
+  const [clipboardOn, setClipboardOn] = useState(() => request.protocol === "rdp" ? parseHostMap(readUiPref("rdpClipboard"), isSwitch)[hostKey] ?? true : request.clipboardEnabled);
+  const [cursor, setCursor] = useState("default");
+  const [connected, setConnected] = useState(false);
+  const frameRef = useRef<HTMLDivElement>(null);
+  // The last text either side copied, so the same text is never sent back.
+  const sharedClipboardRef = useRef<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   const lastRemotePointerRef = useRef<RemoteDesktopPoint | null>(null);
@@ -1186,6 +1202,8 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
     let resizeTimer: number | null = null;
     let pendingResize: RemoteDesktopSize | null = null;
     let lastSentResize: RemoteDesktopSize | null = null;
+    let sizeCorrected = false;
+    let stretchTimer: number | undefined;
 
     const setErrorAndFail = (message: string) => {
       if (disposed) return;
@@ -1197,11 +1215,20 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
       onStatusChange(workspaceId, "error");
     };
 
+    // Real pixels, so remote text is as sharp as local text on a scaled display.
+    const pixelRatio = () => request.protocol === "rdp" ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const paneSize = () => boundedRemoteDesktopSize(host.clientWidth * pixelRatio(), host.clientHeight * pixelRatio());
     const sendResize = () => {
       if (!remoteDesktopCanResize(request.protocol, capabilitiesRef.current)) return;
-      const size = boundedRemoteDesktopSize(host.clientWidth, host.clientHeight);
+      const size = paneSize();
       if (!size) return;
-      setDimensions(size);
+      // Until the server has redrawn itself, stretch the old picture over the
+      // new area instead of showing black bands beside it.
+      if (remoteDesktopSizeChanged({ width: canvas.width, height: canvas.height }, size)) {
+        canvas.style.objectFit = "fill";
+        window.clearTimeout(stretchTimer);
+        stretchTimer = window.setTimeout(() => { canvas.style.objectFit = ""; }, 2500);
+      }
       pendingResize = size;
       if (resizeTimer !== null) return;
       resizeTimer = window.setTimeout(() => {
@@ -1212,7 +1239,7 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
         if (disposed || !next || !IS_TAURI || !sessionId || !remoteDesktopSizeChanged(lastSentResize, next)) return;
         lastSentResize = next;
         void invoke("remote_desktop_resize", { sessionId, ...next }).catch(() => undefined);
-      }, 75);
+      }, 150);
     };
 
     const frames = new RemoteFramebufferQueue(
@@ -1225,7 +1252,14 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
         if (canvas.width !== width || canvas.height !== height) {
           canvas.width = width;
           canvas.height = height;
+          canvas.style.objectFit = "";
           setDimensions({ width, height });
+          // Some servers open with their own size; ask once more for the pane's.
+          if (!sizeCorrected && lastSentResize && Math.abs(lastSentResize.width - width) > 8) {
+            sizeCorrected = true;
+            lastSentResize = null;
+            sendResize();
+          }
         }
         const context = canvas.getContext("2d");
         if (!context) throw new Error("The remote desktop renderer is unavailable.");
@@ -1236,7 +1270,6 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
 
     const boot = async () => {
       setError(null);
-      setCapabilities(null);
       capabilitiesRef.current = null;
       setRemoteClipboard(null);
       setClipboardCopied(false);
@@ -1259,10 +1292,17 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
               return;
             }
             capabilitiesRef.current = helperEvent.payload.capabilities;
-            setCapabilities(helperEvent.payload.capabilities);
             if (helperEvent.payload.capabilities.serverResize) sendResize();
           }
           if (helperEvent.event === "state") {
+            const active = helperEvent.payload.state === "active";
+            setConnected(active);
+            if (!active) {
+              // A new connection knows neither the copied text nor the cursor.
+              sharedClipboardRef.current = null;
+              setCursor("default");
+            }
+            if (active && !document.querySelector("dialog[open]")) canvas.focus();
             if (helperEvent.payload.state === "ready" || helperEvent.payload.state === "active") {
               setError(null);
               onStatusChange(workspaceId, "connected");
@@ -1274,7 +1314,6 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
               canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
               setDimensions({ width: request.width, height: request.height });
               capabilitiesRef.current = null;
-              setCapabilities(null);
               setRemoteClipboard(null);
               setClipboardCopied(false);
               lastRemotePointerRef.current = null;
@@ -1292,16 +1331,33 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
           }
           if (helperEvent.event === "framebuffer") frames.request(helperEvent.payload.generation);
           if (helperEvent.event === "clipboard") {
-            if (!remoteDesktopCanReceiveClipboard(request.protocol, request.clipboardEnabled, capabilitiesRef.current)) {
+            if (!remoteDesktopCanReceiveClipboard(request.protocol, clipboardOn, capabilitiesRef.current)) {
               setErrorAndFail("The remote desktop helper sent clipboard data without negotiated opt-in.");
               return;
             }
-            setRemoteClipboard(helperEvent.payload.text);
-            setClipboardCopied(false);
+            const { text } = helperEvent.payload;
+            sharedClipboardRef.current = text;
+            if (request.protocol === "rdp") {
+              // The banner is the fallback when the window may not write right now.
+              writeClipboardText(text).then(() => setRemoteClipboard(null), () => { setRemoteClipboard(text); setClipboardCopied(false); });
+            } else {
+              setRemoteClipboard(text);
+              setClipboardCopied(false);
+            }
           }
+          if (helperEvent.event === "cursor") setCursor(remoteCursorStyle(helperEvent.payload.shape));
           if (helperEvent.event === "diagnostic") setError(helperEvent.payload.message);
         });
-        const response = await invoke<RemoteDesktopConnectResponse>("remote_desktop_start", { request, onEvent });
+        const size = request.protocol === "rdp" ? paneSize() : null;
+        const launch: RemoteDesktopConnectRequest = {
+          ...request,
+          ...size,
+          clipboardEnabled: clipboardOn,
+          desktopScale: request.protocol === "rdp" ? remoteDesktopScale(window.devicePixelRatio) : 100,
+          trustedCertificate: request.protocol === "rdp" ? parseHostMap(readUiPref("rdpTrustedCertificates"), isFingerprint)[hostKey] : undefined,
+        };
+        if (size) lastSentResize = size;
+        const response = await invoke<RemoteDesktopConnectResponse>("remote_desktop_start", { request: launch, onEvent });
         if (disposed || failed) {
           void invoke("remote_desktop_stop", { sessionId: response.sessionId }).catch(() => undefined);
           return;
@@ -1315,7 +1371,7 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
       }
     };
 
-    const syncFullscreen = () => setIsFullscreen(document.fullscreenElement === host);
+    const syncFullscreen = () => setIsFullscreen(document.fullscreenElement === frameRef.current);
     document.addEventListener("fullscreenchange", syncFullscreen);
 
     const observer = new ResizeObserver(sendResize);
@@ -1330,6 +1386,7 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
       pointerQueueRef.current = [];
       observer.disconnect();
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      window.clearTimeout(stretchTimer);
       resizeTimer = null;
       pendingResize = null;
       document.removeEventListener("fullscreenchange", syncFullscreen);
@@ -1338,7 +1395,7 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
       onNativeTerminalId(workspaceId, null);
       if (IS_TAURI && sessionId) void invoke("remote_desktop_stop", { sessionId }).catch(() => undefined);
     };
-  }, [connectAttempt, instanceKey, onNativeTerminalId, onStatusChange, request, workspaceId]);
+  }, [clipboardOn, connectAttempt, hostKey, instanceKey, onNativeTerminalId, onStatusChange, request, workspaceId]);
 
   const copyRemoteClipboard = async () => {
     if (remoteClipboard === null) return;
@@ -1360,12 +1417,17 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
   };
 
   const toggleFullscreen = async () => {
-    const host = hostRef.current;
+    const host = frameRef.current;
     if (!host) return;
     setFullscreenError(null);
     try {
       if (document.fullscreenElement === host) await document.exitFullscreen();
-      else await host.requestFullscreen();
+      else {
+        await host.requestFullscreen();
+        // Lets Alt+Tab, Escape and the Windows key reach the remote computer.
+        await (navigator as Navigator & { keyboard?: { lock?: () => Promise<void> } }).keyboard?.lock?.().catch(() => undefined);
+        canvasRef.current?.focus();
+      }
     } catch {
       setFullscreenError("Fullscreen mode was blocked by the desktop runtime.");
     }
@@ -1464,9 +1526,9 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
     const sessionId = sessionIdRef.current;
     const text = event.clipboardData.getData("text/plain");
     if (!IS_TAURI || !sessionId || !text) return;
-    if (!remoteDesktopCanSendClipboard(request.protocol, request.clipboardEnabled, capabilitiesRef.current)) {
+    if (!remoteDesktopCanSendClipboard(request.protocol, clipboardOn, capabilitiesRef.current)) {
       event.preventDefault();
-      setError(!request.clipboardEnabled
+      setError(!clipboardOn
         ? `${request.protocol.toUpperCase()} clipboard redirection is disabled for this session.`
         : "The native helper does not advertise clipboard input for this session.");
       return;
@@ -1475,13 +1537,76 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
     void invoke("remote_desktop_clipboard", { payload: { sessionId, text } }).catch((sendError) => setError(String(sendError)));
   };
 
-  return <div className="remote-desktop-viewport" ref={hostRef} aria-label={`${request.protocol.toUpperCase()} remote desktop`}>
-    <canvas ref={canvasRef} className="remote-desktop-canvas" tabIndex={0} onKeyDown={(event) => sendKey(event, true)} onKeyUp={(event) => sendKey(event, false)} onPointerDown={capturePointer} onPointerUp={releasePointer} onPointerCancel={releasePointer} onPointerMove={(event) => event.buttons > 0 && sendPointer(event, true)} onWheel={sendWheel} onPaste={paste} onContextMenu={(event) => event.preventDefault()} />
+  const reconnect = () => setConnectAttempt((attempt) => attempt + 1);
+
+  const rejected = rejectedCertificate(error);
+  const trustCertificateAndReconnect = async (fingerprint: string) => {
+    const known = parseHostMap(readUiPref("rdpTrustedCertificates"), isFingerprint);
+    const changed = Boolean(known[hostKey]);
+    const approved = await confirmAction(
+      changed
+        ? `The certificate of ${request.host} has changed since you approved it. That happens when Windows renews it or the computer was reinstalled, but it can also mean that another computer is answering. Approve only if you expected this.\n\nNew fingerprint: ${shortFingerprint(fingerprint)}`
+        : `${request.host} presented a certificate that no trusted authority signed. This is normal for Windows computers with default settings. MobaRust will remember this certificate and warn you if it changes.\n\nFingerprint: ${shortFingerprint(fingerprint)}`,
+      changed ? "RDP certificate changed" : "Untrusted RDP certificate",
+      "Trust and connect",
+      !changed,
+    );
+    if (!approved) return;
+    writeUiPref("rdpTrustedCertificates", JSON.stringify(withHost(known, hostKey, fingerprint)));
+    reconnect();
+  };
+
+  // Offers newly copied local text to the server, as Windows Remote Desktop does.
+  const shareLocalClipboard = useCallback(async () => {
+    const sessionId = sessionIdRef.current;
+    if (!IS_TAURI || request.protocol !== "rdp" || !sessionId || !clipboardOn || document.activeElement !== canvasRef.current) return;
+    const text = await readClipboardText().catch(() => "");
+    if (!text || text === sharedClipboardRef.current || sessionId !== sessionIdRef.current) return;
+    sharedClipboardRef.current = text;
+    await invoke("remote_desktop_clipboard", { payload: { sessionId, text } }).catch(() => undefined);
+  }, [clipboardOn, request.protocol]);
+  useEffect(() => {
+    const share = () => void shareLocalClipboard();
+    window.addEventListener("focus", share);
+    if (connected) share();
+    return () => window.removeEventListener("focus", share);
+  }, [connected, shareLocalClipboard]);
+
+  const toggleClipboard = () => {
+    writeUiPref("rdpClipboard", JSON.stringify(withHost(parseHostMap(readUiPref("rdpClipboard"), isSwitch), hostKey, !clipboardOn)));
+    sharedClipboardRef.current = null;
+    setClipboardOn(!clipboardOn);
+  };
+
+  const sendCtrlAltDel = async () => {
+    const sessionId = sessionIdRef.current;
+    if (!IS_TAURI || !sessionId) return;
+    const codes = CTRL_ALT_DEL.flatMap((code) => remoteDesktopKeyCode(request.protocol, code, code) ?? []);
+    try {
+      for (const scancode of codes) await invoke("remote_desktop_key", { sessionId, scancode, pressed: true });
+      for (const scancode of [...codes].reverse()) await invoke("remote_desktop_key", { sessionId, scancode, pressed: false });
+    } catch (sendError) {
+      setError(String(sendError));
+    }
+    canvasRef.current?.focus();
+  };
+
+  return <div className="remote-desktop-frame" ref={frameRef}>
+    <div className="remote-desktop-bar" role="toolbar" aria-label="Remote desktop">
+      <strong>{request.host}</strong><span>{connected ? `${dimensions.width} × ${dimensions.height}` : error ? "disconnected" : "connecting…"}</span>
+      <div>
+        <button type="button" disabled={!connected} title="Send Ctrl+Alt+Del to the remote computer" onClick={() => void sendCtrlAltDel()}><KeyRound size={13} /> Ctrl+Alt+Del</button>
+        {request.protocol === "rdp" && <button type="button" aria-pressed={clipboardOn} title={clipboardOn ? "Text copied on either computer can be pasted on the other. Click to turn off; the session reconnects." : "Share copied text with this computer. The session reconnects."} onClick={toggleClipboard}><Copy size={13} /> Clipboard {clipboardOn ? "on" : "off"}</button>}
+        <button type="button" title="Reconnect" onClick={reconnect}><RefreshCw size={13} /> Reconnect</button>
+        <button type="button" title={isFullscreen ? "Exit full screen" : "Full screen"} onClick={() => void toggleFullscreen()}>{isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />} {isFullscreen ? "Exit full screen" : "Full screen"}</button>
+      </div>
+    </div>
+    <div className="remote-desktop-viewport" ref={hostRef} aria-label={`${request.protocol.toUpperCase()} remote desktop`}>
+    <canvas ref={canvasRef} className="remote-desktop-canvas" tabIndex={0} onKeyDown={(event) => sendKey(event, true)} onKeyUp={(event) => sendKey(event, false)} onPointerDown={capturePointer} onPointerUp={releasePointer} onPointerCancel={releasePointer} onFocus={() => void shareLocalClipboard()} style={{ cursor }} onPointerMove={(event) => sendPointer(event, true)} onWheel={sendWheel} onPaste={paste} onContextMenu={(event) => event.preventDefault()} />
     {remoteClipboard !== null && <div className="remote-desktop-clipboard" role="status" aria-live="polite"><div><strong>Remote clipboard received</strong><small>Review it before copying to this computer.</small></div><button type="button" className="outline-button" onClick={() => void copyRemoteClipboard()}><Copy size={13} />{clipboardCopied ? "Copied" : "Copy text"}</button><button type="button" className="outline-button" onClick={dismissRemoteClipboard}>Dismiss</button></div>}
-    {error && <div className="remote-desktop-reconnect" role="alert"><div><strong>Remote desktop unavailable</strong><small>{error}</small></div><button type="button" className="outline-button" onClick={() => setConnectAttempt((attempt) => attempt + 1)}><RefreshCw size={13} />Reconnect</button></div>}
+    {error && <div className="remote-desktop-reconnect" role="alert"><div><strong>Remote desktop unavailable</strong><small>{rejected ? "The server certificate is not trusted yet." : error}</small></div>{rejected && <button type="button" className="outline-button" onClick={() => void trustCertificateAndReconnect(rejected)}><ShieldCheck size={13} />Trust certificate and connect</button>}<button type="button" className="outline-button" onClick={reconnect}><RefreshCw size={13} />Reconnect</button></div>}
     {fullscreenError && <div className="remote-desktop-notice" role="status" aria-live="polite">{fullscreenError}</div>}
-    <button type="button" className="remote-desktop-fullscreen" aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"} title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"} onClick={() => void toggleFullscreen()}>{isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
-    <div className="remote-desktop-overlay"><span className="eyebrow">{request.protocol.toUpperCase()} / NATIVE HELPER</span><strong>{dimensions.width} × {dimensions.height}</strong><small>Click the canvas to focus · input stays inside the native protocol boundary</small>{capabilities && <small>{capabilities.clipboard ? "Clipboard available" : "Clipboard unavailable"} · {capabilities.serverResize ? "server resize" : "local scaling"}{capabilities.gateway ? " · Gateway" : ""} · {remoteDesktopTransportLabel(capabilities)}</small>}{request.protocol === "vnc" && <small>Server resolution is unchanged · viewport scaling is local</small>}</div>
+    </div>
   </div>;
 }
 
@@ -1580,6 +1705,14 @@ function App() {
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [quickConnectHost, setQuickConnectHost] = useState("");
   const [toolsTab, setToolsTab] = useState<ToolTab | null>(null);
+  const [pinnedTools, setPinnedTools] = useState<readonly ToolId[]>(() => parsePinnedTools(readUiPref("pinnedTools")));
+  const togglePinnedToolId = useCallback((id: ToolId) => {
+    setPinnedTools((current) => {
+      const next = togglePinnedTool(current, id);
+      writeUiPref("pinnedTools", JSON.stringify(next));
+      return next;
+    });
+  }, []);
   const [wslTerminalOpen, setWslTerminalOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1603,13 +1736,17 @@ function App() {
   const [terminalAppearance, setTerminalAppearance] = useState<TerminalPreferences>(() => ({
     ...terminalAppearanceFromPrefs(readUiPref("terminalFont"), readUiPref("terminalPalette")),
     rightClickPaste: readUiPref("rightClickPaste") === "1",
+    highlight: highlightSettingsFromPrefs(readUiPref("terminalSyntax"), readUiPref("terminalHighlightWords")),
   }));
   const terminalTheme = terminalThemes[terminalAppearance.palette === "follow" ? colorTheme : terminalAppearance.palette];
   const terminalFont = terminalFonts[terminalAppearance.font].family;
-  const updateTerminalAppearance = useCallback((appearance: TerminalPreferences) => {
+  const updateTerminalAppearance = useCallback((next: TerminalPreferences) => {
+    const appearance = { ...next, highlight: { ...next.highlight, words: cleanHighlightWords(next.highlight.words) } };
     writeUiPref("terminalFont", appearance.font);
     writeUiPref("terminalPalette", appearance.palette);
     writeUiPref("rightClickPaste", appearance.rightClickPaste ? "1" : "0");
+    writeUiPref("terminalSyntax", appearance.highlight.mode);
+    writeUiPref("terminalHighlightWords", JSON.stringify(appearance.highlight.words));
     setTerminalAppearance(appearance);
   }, []);
   const [themeSaving, setThemeSaving] = useState(false);
@@ -1660,9 +1797,7 @@ function App() {
   const [editingWeb, setEditingWeb] = useState<WebBookmark | null>(null);
   const [detachedTabs, setDetachedTabs] = useState<string[]>([]);
   const [tabDrop, setTabDrop] = useState<{ id: string; after: boolean } | null>(null);
-  const suppressTabClickRef = useRef(false);
   const [terminalMenu, setTerminalMenu] = useState<{ id: string; x: number; y: number } | null>(null);
-  const [terminalSyntax, setTerminalSyntax] = useState<SyntaxMode>(() => { const saved = readUiPref("terminalSyntax"); return isSyntaxMode(saved) ? saved : "default"; });
   useEffect(() => {
     const open = (event: Event) => setTerminalMenu((event as CustomEvent<{ id: string; x: number; y: number }>).detail);
     const close = (event: Event) => { if (!(event.target instanceof Element && event.target.closest(".terminal-context-menu"))) setTerminalMenu(null); };
@@ -1678,12 +1813,10 @@ function App() {
       window.removeEventListener("resize", dismiss);
     };
   }, []);
-  const chooseTerminalSyntax = useCallback((id: string, mode: SyntaxMode) => {
-    setTerminalSyntax(mode);
-    writeUiPref("terminalSyntax", mode);
-    terminalInstancesRef.current.forEach((_instance, terminalId) => window.dispatchEvent(new CustomEvent("mobarust-terminal-syntax", { detail: { id: terminalId, mode } })));
-    setSessionNotice(`Syntax highlighting: ${mode === "default" ? "off" : mode}.${id ? "" : ""}`);
-  }, []);
+  const chooseTerminalSyntax = (mode: SyntaxMode) => {
+    updateTerminalAppearance({ ...terminalAppearance, highlight: { ...terminalAppearance.highlight, mode } });
+    setSessionNotice(`Terminal colouring: ${mode === "default" ? "off" : mode}.`);
+  };
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set(parsePinnedGroups(readUiPref("collapsedFolders"), 1000)));
   useEffect(() => {
     if (typeof sessionNotice !== "string") return;
@@ -1745,7 +1878,7 @@ function App() {
   const [tunnels, setTunnels] = useState<SshTunnelEvent[]>([]);
   const [tunnelDraft, setTunnelDraft] = useState<{ kind: "local" | "remote" | "dynamic"; terminalId: string } | null>(null);
   const [remoteMonitor, setRemoteMonitor] = useState<RemoteMonitorSnapshot | null>(null);
-  const [monitorBar, setMonitorBar] = useState(() => readUiPref("monitorBar") === "1");
+  const [monitorBar, setMonitorBar] = useState(() => readUiPref("monitorBar") !== "0");
   const [remoteMonitorStatus, setRemoteMonitorStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [remoteMonitorError, setRemoteMonitorError] = useState<string | null>(null);
   const [remoteMonitorLive, setRemoteMonitorLive] = useState(false);
@@ -1900,6 +2033,7 @@ function App() {
   const remoteProtocol = activeTerminal?.remoteProtocol ?? null;
   const remoteHost = activeTerminal?.remoteHost ?? null;
   const terminalStatus = activeTerminal?.status ?? "closed";
+  const kubeconfig = activeTerminal && !activeTerminal.remoteProtocol ? kubeconfigOfTab(activeTerminal.localTarget.environment) : null;
   const hasSshSession = remoteProtocol === "ssh" && !!remoteSessionId;
   const sftpDockVisible = hasSshSession && sftpDockOpen && activeView === "terminal" && !focusMode && !broadcastEnabled;
   const remoteFilesVisible = sftpDockVisible || (hasSshSession && activeView === "files");
@@ -1925,6 +2059,8 @@ function App() {
       label: label ?? (target.type === "wsl" ? `WSL · ${target.distribution}` : localShellLabel(target) ?? "local shell"),
       localTarget: target,
       savedId,
+      // A cluster's name says more than the shell's own title.
+      pinnedLabel: Boolean(kubeconfigOfTab(target.environment)) || undefined,
     });
     setTerminalTabs((current) => [...current, terminal]);
     setConnectionError(null);
@@ -1933,6 +2069,11 @@ function App() {
   }, [showTerminalTab]);
 
   const openWebTab = useCallback((url: string, title: string) => {
+    if (isLinuxApp()) {
+      // GTK cannot lay a page over part of the window, so it gets its own.
+      invoke("browser_open", { url, title }).catch((error) => setConnectionError(String(error)));
+      return;
+    }
     const terminal = createWorkspaceTerminal({ label: title, webUrl: url, remoteProtocol: null });
     setTerminalTabs((current) => [...current, { ...terminal, status: "connected" }]);
     setConnectionError(null);
@@ -2129,6 +2270,8 @@ function App() {
   const REORDER_SLACK = 14;
   const startTabDrag = useCallback((event: ReactPointerEvent, id: string) => {
     if (event.button !== 0 || (event.target instanceof Element && event.target.closest(".terminal-tab-close"))) return;
+    // Switch on press, as browsers do, instead of waiting for the button to come up.
+    showTerminalTab(id);
     const startX = event.clientX;
     const source = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     let ghost: HTMLElement | null = null;
@@ -2200,8 +2343,6 @@ function App() {
       ghost?.remove();
       source?.classList.remove("tab-drag-source");
       if (active) {
-        suppressTabClickRef.current = true;
-        window.setTimeout(() => { suppressTabClickRef.current = false; }, 0);
         if (tearOff && up instanceof PointerEvent && up.type === "pointerup") void detachTab(id, { x: up.screenX, y: up.screenY });
         else if (drop) moveTerminalTo(id, drop.id, drop.after);
       }
@@ -2210,7 +2351,7 @@ function App() {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
-  }, [detachTab, moveTerminalTo]);
+  }, [detachTab, moveTerminalTo, showTerminalTab]);
 
   const handleTerminalBell = useCallback((workspaceId: string) => {
     const now = Date.now();
@@ -2902,7 +3043,7 @@ function App() {
     try {
       const reset = IS_TAURI ? await invoke<AppSettings>("settings_reset") : defaultSettings;
       setSettings(reset);
-      updateTerminalAppearance({ ...terminalAppearanceFromPrefs(null, null), rightClickPaste: false });
+      updateTerminalAppearance({ ...terminalAppearanceFromPrefs(null, null), rightClickPaste: false, highlight: highlightSettingsFromPrefs(null, null) });
       setSettingsOpen(false);
       setSessionNotice("Settings reset to defaults.");
       setConnectionError(null);
@@ -3082,6 +3223,8 @@ function App() {
     }
   }, [refreshSavedSessions]);
 
+  const [connectingTabs, setConnectingTabs] = useState<{ id: number; label: string }[]>([]);
+  const connectingCounterRef = useRef(0);
   const connectSsh = useCallback(async (request: SshConnectRequest, offerSave = true, label?: string, origin?: TerminalOrigin, shareFrom?: string): Promise<SshConnectFailure | null> => {
     setConnectionError(null);
     setSessionNotice(null);
@@ -3107,9 +3250,12 @@ function App() {
         reconnectAttempts: sshSettings.reconnectEnabled ? sshSettings.reconnectAttempts : 0,
         connectTimeoutMs: sshSettings.connectTimeoutMs,
       };
-      const response = shareFrom
-        ? await invoke<SshConnectResponse>("ssh_open_shared", { authEvents, sourceTerminalId: shareFrom, request: connectRequest })
-        : await invoke<SshConnectResponse>("ssh_connect", { authEvents, request: connectRequest });
+      const connectingId = ++connectingCounterRef.current;
+      setConnectingTabs((current) => [...current, { id: connectingId, label: label ?? `${connectRequest.username}@${connectRequest.host}` }]);
+      const response = await (shareFrom
+        ? invoke<SshConnectResponse>("ssh_open_shared", { authEvents, sourceTerminalId: shareFrom, request: connectRequest })
+        : invoke<SshConnectResponse>("ssh_connect", { authEvents, request: connectRequest })
+      ).finally(() => setConnectingTabs((current) => current.filter((tab) => tab.id !== connectingId)));
       recordAudit("sessionOpened", "SSH");
       const terminalLabel = label ?? `${request.username}@${response.host}`;
       const terminal = createWorkspaceTerminal({
@@ -3266,7 +3412,7 @@ function App() {
     }
   }, [recordAudit, refreshSavedSessions, showTerminalTab]);
 
-  const connectRemoteDesktop = useCallback(async (request: RemoteDesktopConnectRequest, offerSave = true, profileId?: string) => {
+  const connectRemoteDesktop = useCallback(async (request: RemoteDesktopConnectRequest, offerSave = true, profileId?: string, name?: string) => {
     if (request.protocol === "vnc" && request.allowInsecureVnc && !await confirmAction("VNC over TCP is unencrypted. Continue only if this target is trusted or protected by an external tunnel?")) {
       return;
     }
@@ -3274,7 +3420,7 @@ function App() {
     setSessionNotice(null);
     recordAudit("sessionOpened", request.protocol.toUpperCase());
     const terminal = createWorkspaceTerminal({
-      label: `${request.protocol.toUpperCase()} · ${request.host}`,
+      label: name ?? `${request.protocol.toUpperCase()} · ${request.host}`,
       remoteProtocol: request.protocol,
       remoteHost: request.host,
       profileId,
@@ -3345,9 +3491,19 @@ function App() {
     }
   }, []);
 
-  const importSessions = useCallback(async () => {
+  const importSessions = useCallback(async (source: "file" | "paste" = "file") => {
     if (!IS_TAURI) return;
-    const json = await promptText("Paste a secret-free MobaRust session export JSON. Existing session IDs stay unchanged.", "", { multiline: true });
+    let json: string | null | undefined;
+    if (source === "file") {
+      try {
+        json = await invoke<string | null>("local_import_text");
+      } catch (error) {
+        setConnectionError(`Session import failed: ${String(error)}`);
+        return;
+      }
+    } else {
+      json = await promptText("Paste a secret-free MobaRust session export JSON. Existing session IDs stay unchanged.", "", { multiline: true });
+    }
     if (!json?.trim()) return;
     try {
       const report = await invoke<SessionImportReport>("session_import", { payload: { json } });
@@ -3398,15 +3554,48 @@ function App() {
     const stillAllowed = () => !macroAtApproval || (!macroCancelRef.current && macroRunRef.current === macroAtApproval);
     if (!startupPreapproved(session.id, startupCommand) && !await confirmSessionStartup(startupCommand, "the new local shell", stillAllowed)) return;
     if (!stillAllowed()) return;
+    let environment = session.environment;
+    const kube = kubeDetails(session);
+    if (kube) {
+      try {
+        const prepared = await invoke<{ environment: Array<[string, string]> }>("kube_open", kube);
+        environment = [...prepared.environment, ...otherVariables(session.environment)];
+      } catch (error) {
+        setConnectionError(String(error));
+        return;
+      }
+    }
     recordAudit("sessionOpened", "LOCAL", session.id);
     touchSavedSession(session.id);
     startNewTerminal({
       type: "default",
       cwd: session.startup_directory?.trim() ? session.startup_directory : undefined,
-      environment: session.environment?.length ? session.environment : undefined,
+      environment: environment?.length ? environment : undefined,
       startupCommand: startupCommand || undefined,
     }, session.name, session.id);
   }, [recordAudit, startNewTerminal, touchSavedSession]);
+
+  const [kubeDialog, setKubeDialog] = useState<"new" | SavedSession | null>(null);
+  const editSavedSession = useCallback((session: SavedSession) => {
+    if (kubeDetails(session)) setKubeDialog(session);
+    else setEditingSession(session);
+  }, []);
+  const saveKubeSessions = async (drafts: KubeDraft[], open: boolean) => {
+    const original = kubeDialog === "new" ? null : kubeDialog;
+    const saved: SavedSession[] = [];
+    for (const draft of drafts) {
+      const base = original ?? {
+        id: crypto.randomUUID(), protocol: "LOCAL", hostname: "localhost", port: 0, username: null, auth: { kind: "none" },
+        jump_hosts: [], tags: [], favorite: false, startup_directory: null, startup_command: null, notes: null,
+      };
+      const session = { ...base, name: draft.name, folder: draft.folder || null, environment: kubeEnvironment(draft, original?.environment) };
+      saved.push(await invoke<SavedSession>("session_save", original ? { session, original } : { session }));
+    }
+    setKubeDialog(null);
+    refreshSavedSessions();
+    if (open && saved[0]) void openSavedLocalSession(saved[0]);
+    else setSessionNotice(saved.length === 1 ? `Saved ${saved[0].name}.` : `Added ${saved.length} Kubernetes sessions.`);
+  };
 
   const saveEditedSession = useCallback(async (original: SavedSession, session: SavedSession, accent: SessionAccent, runWithoutAsking: boolean) => {
     await invoke<SavedSession>("session_save", { session, original });
@@ -3625,7 +3814,7 @@ function App() {
         allowInsecureVnc: profile.allow_insecure_vnc ?? false,
         reconnectEnabled: profile.reconnect_enabled ?? true,
         reconnectAttempts: profile.reconnect_attempts ?? 3,
-      }, false, session.id);
+      }, false, session.id, session.name);
     }
     const origin = { hue: groupHue(session.folder), savedId: session.id };
     let current = session;
@@ -3687,10 +3876,17 @@ function App() {
       openSharedShell(workspaceId);
       return;
     }
+    if (kubeconfigOfTab(terminal.localTarget.environment)) {
+      // Opened anew: a copy of the environment would share context and namespace.
+      const saved = savedSessions.find((session) => session.id === terminal.savedId);
+      if (saved) void openSavedLocalSession(saved);
+      else setConnectionError("This Kubernetes session is no longer saved, so its tab cannot be duplicated.");
+      return;
+    }
     const spec = terminal.reopen ?? (!terminal.remoteProtocol ? { kind: "local" as const, target: terminal.localTarget, label: terminal.label, savedId: terminal.savedId } : null);
     if (spec) reopenSpec(spec);
     else setConnectionError("This tab cannot be duplicated automatically; open its saved session instead.");
-  }, [openSharedShell, openWebTab, reopenSpec]);
+  }, [openSavedLocalSession, openSharedShell, openWebTab, reopenSpec, savedSessions]);
 
   const reopenClosedTerminal = useCallback(() => {
     const spec = closedTabs[closedTabs.length - 1];
@@ -3936,7 +4132,9 @@ function App() {
   }, [macroRun]);
 
   const lastRemoteDirectory = useRef<{ sessionId: string; path: string } | null>(null);
-  const loadRemoteDirectory = useCallback(async (path: string) => {
+  // The last listing of each SSH session, so returning to its tab shows it at once.
+  const remoteDirectoryCache = useRef(new Map<string, { path: string; entries: RemoteEntry[] }>());
+  const loadRemoteDirectory = useCallback(async (path: string, showCached = false) => {
     if (!remoteSessionId || remoteSessionIdRef.current !== remoteSessionId) return;
     const requestId = ++remoteDirectoryRequestRef.current;
     const sessionId = remoteSessionId;
@@ -3948,9 +4146,10 @@ function App() {
       remoteSessionIdRef.current,
     );
     setRemoteListingSessionId(sessionId);
-    setRemoteEntries([]);
+    const cached = showCached ? remoteDirectoryCache.current.get(sessionId) : undefined;
+    setRemoteEntries(cached?.entries ?? []);
     setRemotePath(path);
-    setSftpStatus("loading");
+    setSftpStatus(cached ? "ready" : "loading");
     setRemoteDirectoryError(null);
     try {
       const entries = await invoke<RemoteEntry[]>("ssh_list_directory", {
@@ -3958,12 +4157,18 @@ function App() {
         path,
       });
       if (!isCurrentRequest()) return;
-      setRemoteEntries(entries);
+      // An unchanged listing keeps its identity, so a background refresh draws nothing.
+      if (!cached || JSON.stringify(cached.entries) !== JSON.stringify(entries)) setRemoteEntries(entries);
       // The host resolves relative paths, so entries reveal the absolute folder.
-      setRemotePath(path.startsWith("/") || !entries.length ? path : remoteParentPath(entries[0].path));
+      const resolvedPath = path.startsWith("/") || !entries.length ? path : remoteParentPath(entries[0].path);
+      setRemotePath(resolvedPath);
+      lastRemoteDirectory.current = { sessionId, path: resolvedPath };
+      rememberBounded(remoteDirectoryCache.current, sessionId, { path: resolvedPath, entries });
       setSftpStatus("ready");
     } catch (error) {
       if (!isCurrentRequest()) return;
+      remoteDirectoryCache.current.delete(sessionId);
+      setRemoteEntries([]);
       setSftpStatus("error");
       setRemoteDirectoryError(conciseSftpError(String(error)));
     }
@@ -3973,6 +4178,7 @@ function App() {
     void loadRemoteDirectory(path);
   }, [loadRemoteDirectory]);
 
+  const remoteMonitorCache = useRef(new Map<string, { snapshot: RemoteMonitorSnapshot; at: number }>());
   const collectRemoteMonitor = useCallback(async () => {
     if (!remoteSessionId || remoteProtocol !== "ssh") return;
     if (!IS_TAURI) {
@@ -3998,6 +4204,7 @@ function App() {
     try {
       const snapshot = await invoke<RemoteMonitorSnapshot>("ssh_collect_remote_monitor", { terminalId: sessionId });
       if (!isCurrentRequest()) return;
+      rememberBounded(remoteMonitorCache.current, sessionId, { snapshot, at: Date.now() });
       setRemoteMonitor(snapshot);
       setRemoteMonitorStatus("ready");
     } catch (error) {
@@ -4845,13 +5052,15 @@ function App() {
 
   useEffect(() => {
     if (!remoteFilesVisible || terminalStatus !== "connected") return;
+    const cached = remoteSessionId ? remoteDirectoryCache.current.get(remoteSessionId) : undefined;
     const previous = lastRemoteDirectory.current;
-    void loadRemoteDirectory(previous?.sessionId === remoteSessionId ? previous.path : ".");
+    void loadRemoteDirectory(cached?.path ?? (previous?.sessionId === remoteSessionId ? previous.path : "."), true);
   }, [loadRemoteDirectory, remoteFilesVisible, remoteSessionId, terminalStatus]);
 
   useEffect(() => {
-    setRemoteMonitor(null);
-    setRemoteMonitorStatus("idle");
+    const cached = remoteSessionId ? remoteMonitorCache.current.get(remoteSessionId) : undefined;
+    setRemoteMonitor(cached?.snapshot ?? null);
+    setRemoteMonitorStatus(cached ? "ready" : "idle");
     setRemoteMonitorError(null);
     setRemoteMonitorLive(false);
   }, [remoteSessionId]);
@@ -4880,7 +5089,10 @@ function App() {
       }
     };
 
-    void refresh();
+    const cached = remoteMonitorCache.current.get(remoteSessionId);
+    const freshFor = cached ? cached.at + pollSeconds * 1000 - Date.now() : 0;
+    if (freshFor > 0) timer = window.setTimeout(refresh, freshFor);
+    else void refresh();
     return () => {
       disposed = true;
       remoteMonitorGenerationRef.current += 1;
@@ -4963,6 +5175,8 @@ function App() {
     if (closing) return;
     // Capture emergency keys before xterm and modal inputs stop propagation.
     const inTerminal = (event: KeyboardEvent) => event.target instanceof HTMLElement && Boolean(event.target.closest(".xterm"));
+    // A focused remote desktop receives every shortcut, as in MobaXterm.
+    const inRemoteDesktop = (event: KeyboardEvent) => event.target instanceof HTMLElement && event.target.classList.contains("remote-desktop-canvas");
     const isEmergency = (event: KeyboardEvent) => event.key === "Escape" || matchesShortcut(event, settings.keyboard.emergencyBroadcastDisable);
     const onEmergencyKeyDown = (event: KeyboardEvent) => {
       if (!isEmergency(event) && !broadcastOpen && editorDocs.length === 0 && !document.querySelector("dialog[open]")
@@ -4973,6 +5187,7 @@ function App() {
         cycleTerminal(matchesShortcut(event, settings.keyboard.nextTab) ? 1 : -1);
         return;
       }
+      if (inRemoteDesktop(event) && !isEmergency(event)) return;
       // xterm stops PageUp/PageDown for scrolling, so tab moves are caught here too.
       if ((matchesShortcut(event, "Ctrl+Shift+PageUp") || matchesShortcut(event, "Ctrl+Shift+PageDown")) && !document.querySelector("dialog[open]")) {
         event.preventDefault();
@@ -5002,7 +5217,7 @@ function App() {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isEmergency(event) || broadcastOpen) return;
+      if (isEmergency(event) || broadcastOpen || inRemoteDesktop(event)) return;
       if (editorDocs.length > 0 || document.querySelector("dialog[open]")) {
         if (matchesShortcut(event, settings.keyboard.closeTab)) event.preventDefault();
         return;
@@ -5189,7 +5404,7 @@ function App() {
                 else sessionActionsRef.current.startNewTerminal();
               }} onEdit={session.id ? () => {
                 const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
-                if (saved) setEditingSession(saved);
+                if (saved) editSavedSession(saved);
               } : undefined} onDuplicate={session.id ? () => {
                 const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                 if (saved) void sessionActionsRef.current.duplicateFromList(saved);
@@ -5200,7 +5415,7 @@ function App() {
             ))}
             {remoteSessionCount > 0 && <div className="folder-heading muted-folder"><ChevronDown size={13} /> Servers <span>{remoteSessionCount}</span></div>}
             {(() => {
-              const remoteRows = filteredSessions.filter((session) => session.type === "SSH" || session.type === "TELNET" || session.type === "SERIAL" || session.type === "RDP" || session.type === "VNC");
+              const remoteRows = filteredSessions.filter((session) => session.type !== "LOCAL");
               const grouped = new Map(groupSessionsByFolder(remoteRows).map(([folder, sessions]) => [normalizeFolder(folder, "Unfiled"), sessions] as const));
               const webByFolder = new Map<string, WebBookmark[]>();
               for (const item of visibleWebBookmarks) {
@@ -5243,7 +5458,7 @@ function App() {
                     if (saved) void sessionActionsRef.current.connectSavedSession(saved, true).then(() => setActiveView("files"));
                   } : undefined} onEdit={session.id ? () => {
                     const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
-                    if (saved) setEditingSession(saved);
+                    if (saved) editSavedSession(saved);
                   } : undefined} onDuplicate={session.id ? () => {
                     const saved = sessionActionsRef.current.savedSessions.find((item) => item.id === session.id);
                     if (saved) void sessionActionsRef.current.duplicateFromList(saved);
@@ -5267,7 +5482,7 @@ function App() {
                 <VirtualRows items={items} />
               </>;
             })()}
-  </>, [activeSavedId, collapsedFolders, filteredSessions, folderStyles, groupRunning, localSessionCount, pinnedGroups, remoteSessionCount, search, sessionAccents, togglePinnedGroup, openWebTab, saveWebBookmarks, visibleWebBookmarks, webBookmarks]);
+  </>, [editSavedSession, activeSavedId, collapsedFolders, filteredSessions, folderStyles, groupRunning, localSessionCount, pinnedGroups, remoteSessionCount, search, sessionAccents, togglePinnedGroup, openWebTab, saveWebBookmarks, visibleWebBookmarks, webBookmarks]);
   const activeTransferCount = transfers.filter((transfer) => !["completed", "cancelled", "failed"].includes(transfer.state)).length;
   const activeTunnelCount = tunnels.filter((tunnel) => !["stopped", "failed"].includes(tunnel.state)).length;
   const isDesktopTab = remoteProtocol === "rdp" || remoteProtocol === "vnc";
@@ -5300,9 +5515,27 @@ function App() {
     const isDesktop = (terminal.remoteProtocol === "rdp" || terminal.remoteProtocol === "vnc") && terminal.remoteDesktopRequest;
     const detached = detachedTabs.includes(terminal.id);
     if (terminal.webUrl) return <WebTabPane key={`${terminal.id}:${terminal.webUrl}`} tabId={terminal.id} url={terminal.webUrl} onError={setConnectionError} />;
-    const view = isDesktop ? <RemoteDesktopViewport workspaceId={terminal.id} instanceKey={terminal.instanceKey} request={terminal.remoteDesktopRequest!} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} /> : <TerminalViewport label={terminal.label} theme={terminalTheme} fontFamily={terminalFont} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} fontSize={settings.appearance.fontSize} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickPaste={terminalAppearance.rightClickPaste} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onBell={handleTerminalBell} />;
+    const view = isDesktop ? <RemoteDesktopViewport workspaceId={terminal.id} instanceKey={terminal.instanceKey} request={terminal.remoteDesktopRequest!} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} /> : <TerminalViewport label={terminal.label} theme={terminalTheme} fontFamily={terminalFont} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} fontSize={settings.appearance.fontSize} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickPaste={terminalAppearance.rightClickPaste} highlight={terminalAppearance.highlight} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onBell={handleTerminalBell} />;
     return <>{view}{detached && <div className="detached-overlay"><span>This tab is open in its own window.</span><button type="button" onClick={() => reattachTab(terminal.id)}><ArrowLeftToLine size={16} /> Reattach this tab</button></div>}</>;
-  }, [detachedTabs, reattachTab, terminalTheme, terminalFont, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalBell, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, settings.appearance.fontSize, settings.general.confirmMultilinePaste, settings.terminal.copyOnSelect, settings.terminal.cursorBlink, settings.terminal.scrollbackLines, terminalAppearance.rightClickPaste]);
+  }, [detachedTabs, reattachTab, terminalTheme, terminalFont, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalBell, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, settings.appearance.fontSize, settings.general.confirmMultilinePaste, settings.terminal.copyOnSelect, settings.terminal.cursorBlink, settings.terminal.scrollbackLines, terminalAppearance.highlight, terminalAppearance.rightClickPaste]);
+
+  const toolEntries: readonly { id: ToolId; label: string; short: string; hint?: string; icon: typeof Zap; onSelect: () => void }[] = [
+    { id: "macros", label: "Macros", short: "Macros", hint: formatShortcut(settings.keyboard.openMacros), icon: Play, onSelect: () => setMacrosOpen(true) },
+    { id: "snippets", label: "Snippets", short: "Snippets", icon: ScrollText, onSelect: () => setSnippetsOpen(true) },
+    { id: "vault", label: "Credential vault", short: "Vault", icon: KeyRound, onSelect: () => setCredentialsOpen(true) },
+    { id: "keygen", label: "SSH key generator", short: "Keygen", icon: KeySquare, onSelect: () => setToolsTab("keygen") },
+    { id: "scanner", label: "Network scanner", short: "Scanner", icon: Radar, onSelect: () => setToolsTab("scanner") },
+    { id: "wol", label: "Wake-on-LAN", short: "Wake-on-LAN", icon: Power, onSelect: () => setToolsTab("wol") },
+    { id: "diagnostics", label: "Network diagnostics", short: "Diagnostics", icon: Activity, onSelect: () => setActiveView("diagnostics") },
+    { id: "text", label: "Base64 / hash / text converters", short: "Converters", icon: Binary, onSelect: () => setToolsTab("text") },
+    { id: "diff", label: "Text diff", short: "Text diff", icon: GitCompare, onSelect: () => setToolsTab("diff") },
+    { id: "audit", label: "Audit history", short: "Audit", icon: History, onSelect: () => setActiveView("audit") },
+  ];
+  const pinnedToolEntries = pinnedTools.flatMap((id) => toolEntries.filter((entry) => entry.id === id));
+  const toolMenuItems: MenuItem[] = toolEntries.map((entry) => ({
+    label: entry.label, hint: entry.hint, onSelect: entry.onSelect,
+    pinned: pinnedTools.includes(entry.id), onTogglePin: () => togglePinnedToolId(entry.id),
+  }));
 
   if (closing) return <main className={`app-shell shutdown-state theme-${colorTheme}`}><section role="status" aria-live="polite"><LoaderCircle className="spin" size={24} aria-hidden="true" /><h1>Closing MobaRust</h1><p>Closing local terminals and finishing SSH file cleanup before exiting.</p></section></main>;
 
@@ -5329,14 +5562,8 @@ function App() {
         <div className="topbar-actions">
           <button className="topbar-command" onClick={() => setQuickConnectOpen(true)} title="Quick connect"><Network size={14} /> Quick connect <kbd>{formatShortcut(settings.keyboard.quickConnect)}</kbd></button>
           <button className="topbar-command" onClick={() => setPaletteOpen(true)} title="Command palette"><Command size={14} /> Commands <kbd>{formatShortcut(settings.keyboard.commandPalette)}</kbd></button>
-          <MenuButton className="topbar-command" label="Tools" items={[
-            { label: "Macros", hint: formatShortcut(settings.keyboard.openMacros), onSelect: () => setMacrosOpen(true) },
-            { label: "Snippets", onSelect: () => setSnippetsOpen(true) },
-            { label: "Credential vault", onSelect: () => setCredentialsOpen(true) },
-            { label: "SSH key generator", onSelect: () => setToolsTab("keygen") }, { label: "Network scanner", onSelect: () => setToolsTab("scanner") }, { label: "Wake-on-LAN", onSelect: () => setToolsTab("wol") }, { label: "Network diagnostics", onSelect: () => setActiveView("diagnostics") },
-            { label: "Base64 / hash / text converters", onSelect: () => setToolsTab("text") }, { label: "Text diff", onSelect: () => setToolsTab("diff") },
-            { label: "Audit history", onSelect: () => setActiveView("audit") },
-          ]}><Wrench size={14} /> Tools <ChevronDown size={12} /></MenuButton>
+          <MenuButton className="topbar-command" label="Tools" items={toolMenuItems}><Wrench size={14} /> Tools <ChevronDown size={12} /></MenuButton>
+          {IS_TAURI && <PublicIpBadge />}
           <button className="theme-toggle" aria-label={`Switch to ${colorTheme === "dark" ? "light" : "dark"} mode`} title={`Switch to ${colorTheme === "dark" ? "light" : "dark"} mode`} disabled={themeSaving} onClick={() => void toggleTheme()}>
             {colorTheme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
           </button>
@@ -5357,14 +5584,9 @@ function App() {
         <button type="button" className="ribbon-item" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={20} /><span>MultiExec</span></button>
         <button type="button" className="ribbon-item" onClick={() => setActiveView("tunnels")}><ExternalLink size={20} /><span>Tunneling</span></button>
         <button type="button" className="ribbon-item" onClick={() => setActiveView("files")}><Download size={20} /><span>SFTP</span></button>
-        <MenuButton className="ribbon-item" label="Tools" items={[
-          { label: "Macros", hint: formatShortcut(settings.keyboard.openMacros), onSelect: () => setMacrosOpen(true) },
-          { label: "Snippets", onSelect: () => setSnippetsOpen(true) },
-          { label: "Credential vault", onSelect: () => setCredentialsOpen(true) },
-          { label: "SSH key generator", onSelect: () => setToolsTab("keygen") }, { label: "Network scanner", onSelect: () => setToolsTab("scanner") }, { label: "Wake-on-LAN", onSelect: () => setToolsTab("wol") }, { label: "Network diagnostics", onSelect: () => setActiveView("diagnostics") },
-          { label: "Base64 / hash / text converters", onSelect: () => setToolsTab("text") }, { label: "Text diff", onSelect: () => setToolsTab("diff") },
-          { label: "Audit history", onSelect: () => setActiveView("audit") },
-        ]}><Wrench size={20} /><span>Tools</span></MenuButton>
+        <MenuButton className="ribbon-item" label="Tools" items={toolMenuItems}><Wrench size={20} /><span>Tools</span></MenuButton>
+        {pinnedToolEntries.map((entry) => <button key={entry.id} type="button" className="ribbon-item ribbon-pinned" onClick={entry.onSelect}
+          onContextMenu={(event) => { event.preventDefault(); togglePinnedToolId(entry.id); }} title={`${entry.label} (right-click to unpin)`}><entry.icon size={20} /><span>{entry.short}</span></button>)}
         <button type="button" className="ribbon-item" onClick={openSettings}><Settings2 size={20} /><span>Settings</span></button>
         <button type="button" className="ribbon-item" onClick={() => setHelpOpen(true)}><CircleHelp size={20} /><span>Help</span></button>
       </nav>
@@ -5400,7 +5622,8 @@ function App() {
             <div className="list-heading"><span>{recentOnly ? "Recent sessions" : favoritesOnly ? "Favorite sessions" : "Sessions"}</span><MenuButton buttonRef={batchEditorButtonRef} className="session-menu-button" label="Import and manage sessions" items={[
               { label: "Import from MobaXterm…", disabled: !!sessionListError, onSelect: () => setMobaXtermImportOpen(true) },
               { label: "Import OpenSSH config…", disabled: !!sessionListError, onSelect: importOpenSshConfig },
-              { label: "Import MobaRust export…", disabled: !!sessionListError, onSelect: importSessions },
+              { label: "Import MobaRust export from file…", disabled: !!sessionListError, onSelect: () => void importSessions("file") },
+              { label: "Paste MobaRust export…", disabled: !!sessionListError, onSelect: () => void importSessions("paste") },
               { label: "Export sessions…", disabled: !!sessionListError, onSelect: exportSessions },
               { label: "Edit several sessions…", disabled: !IS_TAURI || !!sessionListError || savedSessions.length === 0, onSelect: () => setBatchEditorOpen(true) },
             ]}>Import <ChevronDown size={12} /></MenuButton></div>
@@ -5413,7 +5636,7 @@ function App() {
             {!sessionListError && filteredSessions.length === 0 && (search || favoritesOnly || recentOnly) && <div className="empty-search">No matching sessions
               {search.trim() && !favoritesOnly && !recentOnly && <button type="button" className="outline-button" onClick={() => { setQuickConnectHost(search.trim()); setQuickConnectOpen(true); }}><Plus size={13} /> Create session for “{search.trim()}”</button>}
             </div>}
-            {IS_TAURI && sessionsLoadedRef.current && !sessionListError && savedSessions.every((session) => session.protocol === "LOCAL") && !search && !favoritesOnly && !recentOnly && <div className="first-run">
+            {IS_TAURI && sessionsLoadedRef.current && !sessionListError && savedSessions.every((session) => session.protocol === "LOCAL" && !kubeDetails(session)) && !search && !favoritesOnly && !recentOnly && <div className="first-run">
               <strong>Add your servers</strong>
               <p>Bring the sessions you already have, or connect to one now.</p>
               <button type="button" className="primary-button" onClick={() => setMobaXtermImportOpen(true)}>Import from MobaXterm</button>
@@ -5476,18 +5699,18 @@ function App() {
                         <div key={terminal.id} data-tab-id={terminal.id} onPointerDown={(event) => startTabDrag(event, terminal.id)} className={`terminal-tab ${selected ? "selected" : ""}${pinned ? " pinned" : ""}${tabDrop?.id === terminal.id ? (tabDrop.after ? " drop-after" : " drop-before") : ""}`} style={accent ? { "--tab-hue": accent } as CSSProperties : undefined} title={terminal.remoteHost ? `${terminal.label} · ${terminal.remoteHost}` : terminal.label}
                           onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeTerminal(terminal.id); } }}
                           onContextMenu={(event) => { event.preventDefault(); setTabMenu({ id: terminal.id, x: event.clientX, y: event.clientY }); }}>
-                          <button type="button" className="terminal-tab-select" aria-pressed={selected} onClick={() => { if (!suppressTabClickRef.current) showTerminalTab(terminal.id); }}>
+                          <button type="button" className="terminal-tab-select" aria-pressed={selected} onClick={(event) => { if (event.detail === 0) showTerminalTab(terminal.id); }}>
                             <span className={`terminal-tab-dot terminal-tab-dot-${terminal.status}`} />
                             <span>{terminal.label}</span>
-                            <span className="terminal-tab-meta">{terminal.status === "connected" && terminal.remoteProtocol === "ssh" ? null : terminal.status === "connected" ? terminal.webUrl ? "WEB" : terminal.remoteProtocol ?? localShellLabel(terminal.localTarget) ?? "local" : terminal.status}</span>
+                            <span className="terminal-tab-meta">{terminal.status === "connected" && terminal.remoteProtocol === "ssh" ? null : terminal.status === "connected" ? terminal.webUrl ? "WEB" : terminal.remoteProtocol ?? (kubeconfigOfTab(terminal.localTarget.environment) ? "K8S" : localShellLabel(terminal.localTarget) ?? "local") : terminal.status}</span>
                           </button>
                           {selected && <span className="terminal-tab-notch" aria-hidden="true" />}
                           {pinned ? <button type="button" className="terminal-tab-close" aria-label={`Unpin ${terminal.label}`} title="Unpin tab" onClick={() => togglePinTab(terminal.id)}><Pin size={12} /></button>
                             : <button type="button" className="terminal-tab-close" aria-label={`Close ${terminal.label}`} title={`Close ${terminal.label}`} onClick={() => closeTerminal(terminal.id)}><X size={13} /></button>}
                         </div>
                       );
-                    })}</div>
-                  <div className="terminal-toolbar-actions">{hasSshSession && !focusMode && !broadcastEnabled && <button type="button" className="sftp-dock-toggle" aria-label="Files beside terminal" aria-pressed={sftpDockOpen} title="Files beside terminal" onClick={toggleSftpDock}><FolderOpen size={14} /> Files</button>}<button type="button" className={`terminal-broadcast-button ${broadcastEnabled ? "active" : ""}`} aria-label="Configure broadcast input" title="Configure broadcast input" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={14} /> {activeBroadcastTargets ? `${activeBroadcastTargets.length} targets` : "Broadcast"}</button><button type="button" className="terminal-new-tab" aria-label="New terminal tab" title="New terminal tab" onClick={() => startNewTerminal()}><Plus size={14} /></button><button type="button" aria-label="Split terminal right" title="Split right" onClick={() => openSplit("right")}><PanelRight size={14} /></button><button type="button" aria-label="Split terminal down" title="Split down" onClick={() => openSplit("down")}><PanelBottom size={14} /></button><button type="button" aria-label={focusMode ? "Exit focus mode" : "Maximize terminal"} aria-pressed={focusMode} title={`${focusMode ? "Restore layout" : "Maximize terminal"} (${formatShortcut("Mod+Shift+Enter")})`} onClick={() => setFocusMode((current) => !current)}>{focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button><MenuButton label="More terminal actions" items={[
+                    })}{connectingTabs.map((tab) => <div key={`connecting-${tab.id}`} className="terminal-tab terminal-tab-connecting" role="status"><span className="terminal-tab-dot terminal-tab-dot-starting" /><span>{tab.label}</span><span className="terminal-tab-meta">connecting…</span></div>)}</div>
+                  <div className="terminal-toolbar-actions">{kubeconfig && <KubeSwitcher key={selectedTerminalId} kubeconfig={kubeconfig} onClosed={() => window.requestAnimationFrame(() => requestTerminalFocus(selectedTerminalId))} />}{hasSshSession && !focusMode && !broadcastEnabled && <button type="button" className="sftp-dock-toggle" aria-label="Files beside terminal" aria-pressed={sftpDockOpen} title="Files beside terminal" onClick={toggleSftpDock}><FolderOpen size={14} /> Files</button>}<button type="button" className={`terminal-broadcast-button ${broadcastEnabled ? "active" : ""}`} aria-label="Configure broadcast input" title="Configure broadcast input" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={14} /> {activeBroadcastTargets ? `${activeBroadcastTargets.length} targets` : "Broadcast"}</button><button type="button" className="terminal-new-tab" aria-label="New terminal tab" title="New terminal tab" onClick={() => startNewTerminal()}><Plus size={14} /></button><button type="button" aria-label="Split terminal right" title="Split right" onClick={() => openSplit("right")}><PanelRight size={14} /></button><button type="button" aria-label="Split terminal down" title="Split down" onClick={() => openSplit("down")}><PanelBottom size={14} /></button><button type="button" aria-label={focusMode ? "Exit focus mode" : "Maximize terminal"} aria-pressed={focusMode} title={`${focusMode ? "Restore layout" : "Maximize terminal"} (${formatShortcut("Mod+Shift+Enter")})`} onClick={() => setFocusMode((current) => !current)}>{focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button><MenuButton label="More terminal actions" items={[
                     { label: "Find in terminal", hint: formatShortcut("Mod+F"), disabled: isDesktopTab, onSelect: () => setTerminalSearchOpen(true) },
                     { label: "Copy selection", disabled: isDesktopTab, onSelect: () => void copyTerminalSelection() },
                     { label: "Clear scrollback", disabled: isDesktopTab, onSelect: clearTerminalScrollback },
@@ -5531,7 +5754,7 @@ function App() {
                     <div className={`terminal-frame terminal-tabs-frame ${terminalLayout.kind === "split" ? "terminal-frame-has-layout" : "terminal-frame-single"}`}><TerminalLayoutView node={terminalLayout} terminals={terminalTabs} background={terminalTheme.background} broadcastTargets={activeBroadcastTargets} broadcastPaused={broadcastPaused} configuringBroadcast={broadcastOpen} renderPane={renderTerminalPane} onFocus={broadcastEnabled ? setBroadcastFocusId : setActiveTerminalId} onPaneClick={(id) => terminalInstancesRef.current.get(id)?.terminal.focus()} onPaneMenu={(id, x, y) => setTabMenu({ id, x, y, inTerminal: true })} onStartResize={beginSplitResize} onAdjustResize={adjustSplitRatio} onResetResize={resetSplitRatio} /></div>
                   </div>
                   <div className="terminal-statusbar"><span><span className="status-square" /> {activeTerminal ? terminalStatus : "no terminal"}</span><span>{!activeTerminal ? null : remoteProtocol ? `${remoteProtocol} transport` : "local process"}</span><span>{settings.appearance.fontSize}px</span><span className="terminal-status-spacer" />{remoteProtocol === "ssh" && remoteSessionId && <MonitorBarToggle on={monitorBar} onChange={(on) => { setMonitorBar(on); writeUiPref("monitorBar", on ? "1" : "0"); }} />}{remoteProtocol === "telnet" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectTelnet()}><RefreshCw size={12} /> Reconnect Telnet</button>}{remoteProtocol === "serial" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectSerial()}><RefreshCw size={12} /> Reconnect serial</button>}<span>v{appVersion}</span></div>
-                  {monitorBar && remoteProtocol === "ssh" && remoteSessionId && <MonitorStrip snapshot={remoteMonitor} />}
+                  {monitorBar && remoteProtocol === "ssh" && remoteSessionId && <MonitorStrip key={remoteSessionId} snapshot={remoteMonitor} />}
               </section>
               {activeView === "files" && hasSshSession ? (
                 remoteFiles
@@ -5573,14 +5796,20 @@ function App() {
         { label: "Rename tab", hint: formatShortcut("Mod+Shift+R"), icon: TerminalIcon, run: () => window.setTimeout(() => void renameTerminal(selectedTerminalId)) },
         { label: "Close tab", hint: formatShortcut(settings.keyboard.closeTab), icon: X, run: () => closeTerminal(selectedTerminalId) },
         { label: "Reopen closed tab", hint: formatShortcut("Mod+Shift+T"), icon: RefreshCw, run: reopenClosedTerminal },
+        ...(IS_TAURI ? [{ label: "Add a Kubernetes session", hint: "kubeconfig", icon: ShipWheel, run: () => setKubeDialog("new") }] : []),
         { label: "Broadcast input", hint: formatShortcut("Mod+Shift+D"), icon: Radio, run: () => { stopBroadcast(); setBroadcastOpen(true); } },
-      ]} sessions={savedSessions.map((session) => ({ label: session.name, hint: session.protocol, icon: session.protocol === "LOCAL" ? TerminalIcon : Server, run: () => void connectSavedSession(session, true) }))} onClose={() => setPaletteOpen(false)} onNewTerminal={() => startNewTerminal()} onNewShell={startExplicitShell} onNewWslTerminal={openWslTerminalPicker} onQuickConnect={() => { setQuickConnectOpen(true); setPaletteOpen(false); }} onOpenFiles={openSftpView} onOpenSettings={() => { openSettings(); setPaletteOpen(false); }} onOpenCredentials={() => { setCredentialsOpen(true); setPaletteOpen(false); }} onOpenSnippets={() => { setSnippetsOpen(true); setPaletteOpen(false); }} onOpenMacros={() => { setMacrosOpen(true); setPaletteOpen(false); }} onOpenAudit={() => { setActiveView("audit"); setPaletteOpen(false); }} onToggleSidebar={() => { setSidebarOpen((open) => !open); setPaletteOpen(false); }} onFocusPane={focusPane} onSaveTerminalOutput={() => void saveTerminalOutput()} />}
+      ]} sessions={savedSessions.map((session) => ({ label: session.name, hint: kubeDetails(session) ? "Kubernetes" : session.protocol, icon: kubeDetails(session) ? ShipWheel : session.protocol === "LOCAL" ? TerminalIcon : Server, run: () => void connectSavedSession(session, true) }))} onClose={() => setPaletteOpen(false)} onNewTerminal={() => startNewTerminal()} onNewShell={startExplicitShell} onNewWslTerminal={openWslTerminalPicker} onQuickConnect={() => { setQuickConnectOpen(true); setPaletteOpen(false); }} onOpenFiles={openSftpView} onOpenSettings={() => { openSettings(); setPaletteOpen(false); }} onOpenCredentials={() => { setCredentialsOpen(true); setPaletteOpen(false); }} onOpenSnippets={() => { setSnippetsOpen(true); setPaletteOpen(false); }} onOpenMacros={() => { setMacrosOpen(true); setPaletteOpen(false); }} onOpenAudit={() => { setActiveView("audit"); setPaletteOpen(false); }} onToggleSidebar={() => { setSidebarOpen((open) => !open); setPaletteOpen(false); }} onFocusPane={focusPane} onSaveTerminalOutput={() => void saveTerminalOutput()} />}
       {toolsTab && <ToolsModal initialTab={toolsTab} onClose={() => setToolsTab(null)} onConnectHost={(host) => { setQuickConnectHost(host); setQuickConnectOpen(true); }} onOpenDiagnostics={() => setActiveView("diagnostics")} />}
       {helpOpen && <HelpModal keyboard={settings.keyboard} onClose={() => setHelpOpen(false)} />}
       {editingWeb && <WebSessionDialog bookmark={editingWeb} folders={[...new Set([...savedSessions.map((item) => item.folder).filter(Boolean), ...webBookmarks.map((item) => item.folder ?? "")].filter(Boolean))] as string[]} onSave={(next) => { saveWebBookmarks(webBookmarks.map((item) => item.id === next.id ? next : item)); setEditingWeb(null); }} onClose={() => setEditingWeb(null)} />}
-      {quickConnectOpen && <QuickConnectDialog initialHost={quickConnectHost} error={connectionError} allowBrowser={IS_TAURI} startOnBrowser={quickConnectBrowser} onOpenWeb={(url, title) => { openWebTab(url, title); setQuickConnectOpen(false); setQuickConnectBrowser(false); }} onClose={() => { setQuickConnectOpen(false); setQuickConnectBrowser(false); setQuickConnectHost(""); setConnectionError(null); }} onConnectSsh={connectNewSsh} onConnectTelnet={connectTelnet} onConnectSerial={connectSerial} onConnectRemoteDesktop={connectRemoteDesktop} />}
+      {quickConnectOpen && <QuickConnectDialog initialHost={quickConnectHost} error={connectionError} allowBrowser={IS_TAURI} onKubernetes={() => { setQuickConnectOpen(false); setQuickConnectBrowser(false); setQuickConnectHost(""); setConnectionError(null); setKubeDialog("new"); }} startOnBrowser={quickConnectBrowser} onOpenWeb={(url, title) => { openWebTab(url, title); setQuickConnectOpen(false); setQuickConnectBrowser(false); }} onClose={() => { setQuickConnectOpen(false); setQuickConnectBrowser(false); setQuickConnectHost(""); setConnectionError(null); }} onConnectSsh={connectNewSsh} onConnectTelnet={connectTelnet} onConnectSerial={connectSerial} onConnectRemoteDesktop={connectRemoteDesktop} />}
       {tunnelDraft && <TunnelDialog kind={tunnelDraft.kind} onClose={() => setTunnelDraft(null)} onStart={startTunnel} />}
       {wslTerminalOpen && <WslTerminalDialog onClose={() => setWslTerminalOpen(false)} onSelect={startWslTerminal} />}
+      {kubeDialog && (() => {
+        const editing = kubeDialog === "new" ? null : kubeDialog;
+        const details = editing && kubeDetails(editing);
+        return <KubeSessionDialog editing={editing && details ? { ...details, name: editing.name, folder: editing.folder ?? "" } : undefined} folders={[...new Set(savedSessions.flatMap((item) => item.folder ? [item.folder] : []))]} added={savedSessions.flatMap((item) => kubeDetails(item)?.path ?? [])} onSave={saveKubeSessions} onClose={() => setKubeDialog(null)} />;
+      })()}
       {editingSession && <SessionEditor session={editingSession} savedAccent={sessionAccents.get(editingSession.id) ?? "default"} savedRunWithoutAsking={startupPreapproved(editingSession.id, editingSession.startup_command)} onClose={() => setEditingSession(null)} onSave={saveEditedSession} onDuplicate={duplicateSavedSession} />}
       {exportOpen && <ExportSessionsDialog onCancel={() => setExportOpen(false)} onExport={(choice) => void runExport(choice)} />}
       {credentialAsk && <CredentialPromptDialog spec={credentialAsk.spec}
@@ -5596,11 +5825,11 @@ function App() {
         } : undefined}
         onEdit={(() => {
           const saved = savedSessions.find((item) => item.id === connectFailures[0].savedId);
-          return saved ? () => { setConnectFailures([]); setEditingSession(saved); } : undefined;
+          return saved ? () => { setConnectFailures([]); editSavedSession(saved); } : undefined;
         })()} />}
       {editingFolder && <FolderEditModal key={editingFolder} path={editingFolder} name={editingFolder.split("/").pop() ?? editingFolder} renamable={editingFolder !== "Unfiled"} style={folderStyles[editingFolder] ?? {}} onClose={() => setEditingFolder(null)} onSave={(result) => applyFolderEdit(editingFolder, result)} />}
       {batchEditorOpen && <SessionBatchEditor sessions={savedSessions} onClose={closeBatchEditor} onSave={applyBatchSessionEdit} />}
-      {settingsOpen && <SettingsModal settings={settings} terminalAppearance={terminalAppearance} error={settingsError} portableVaultStatus={portableVaultStatus} onClose={() => setSettingsOpen(false)} onSave={saveSettings} onReset={resetSettings} onExport={exportSettings} onImport={importSettings} onExportDiagnostics={exportDiagnostics} onPortableCreate={createPortableVault} onPortableUnlock={unlockPortableVault} onPortableLock={lockPortableVault} />}
+      {settingsOpen && <SettingsModal settings={settings} colorTheme={colorTheme} terminalAppearance={terminalAppearance} error={settingsError} portableVaultStatus={portableVaultStatus} onClose={() => setSettingsOpen(false)} onSave={saveSettings} onReset={resetSettings} onExport={exportSettings} onImport={importSettings} onExportDiagnostics={exportDiagnostics} onPortableCreate={createPortableVault} onPortableUnlock={unlockPortableVault} onPortableLock={lockPortableVault} />}
       {credentialsOpen && <CredentialVaultModal portableVaultStatus={portableVaultStatus} onClose={() => setCredentialsOpen(false)} onSave={saveCredential} onDelete={deleteCredential} onPortableSave={savePortableCredential} onPortableDelete={deletePortableCredential} />}
       {editorDocs.length > 0 && <RemoteEditorWorkspace docs={editorDocs} activeId={activeEditorId ?? editorDocs[0].id} quitBlocked={remoteEditorQuitBlocked} onActivate={setActiveEditorId} onCloseDoc={closeEditorDoc} onCloseAll={closeAllEditors} onOpenPath={openEditorPath} onReload={reloadRemoteTextFile} onSave={saveRemoteTextFile} onSaveAs={saveRemoteTextFileAs} />}
       {snippetsOpen && <SnippetsModal snippets={snippets} onClose={() => setSnippetsOpen(false)} onSave={saveSnippet} onDelete={deleteSnippet} onCopy={copySnippet} />}
@@ -5614,7 +5843,7 @@ function App() {
             if (!target) return null;
             return <>
               {item("Connect", () => void connectSavedSession(target, true))}
-              {item("Edit session", () => setEditingSession(target))}
+              {item("Edit session", () => editSavedSession(target))}
               {item("Duplicate session", () => void duplicateSavedSession(target))}
               {item("Delete session", () => void deleteSavedSession(target), true)}
             </>;
@@ -5630,7 +5859,8 @@ function App() {
           return <>
             {item("New session", () => setQuickConnectOpen(true))}
             {item("Import sessions from MobaXterm…", () => setMobaXtermImportOpen(true))}
-            {item("Import sessions from file…", () => void importSessions())}
+            {item("Import sessions from file…", () => void importSessions("file"))}
+            {item("Paste sessions export…", () => void importSessions("paste"))}
             {item("Export all sessions to file…", () => exportSessions(), false, savedSessions.length === 0)}
             {item("Clear saved sessions…", () => void clearSavedSessions(), true, savedSessions.length === 0)}
           </>;
@@ -5642,7 +5872,7 @@ function App() {
         return <TerminalContextMenu x={terminalMenu.x} y={terminalMenu.y} onClose={() => { setTerminalMenu(null); requestTerminalFocus(id); }} actions={{
           hasSelection: Boolean(instance?.terminal.hasSelection()),
           canSave: IS_TAURI && Boolean(instance),
-          syntax: terminalSyntax,
+          syntax: terminalAppearance.highlight.mode,
           copy: () => void copyTerminalSelection(),
           copyAll: () => { const text = instance ? terminalBufferText(instance.terminal.buffer.active) : ""; if (text) void navigator.clipboard?.writeText(text).then(() => setSessionNotice("Whole terminal buffer copied.")).catch(() => setConnectionError("Clipboard access was denied.")); else setSessionNotice("This terminal has no text to copy."); },
           paste: () => void handleTerminalPaste(id, nativeTerminalIdsRef.current.get(id) ?? null, readClipboardText, settings.general.confirmMultilinePaste),
@@ -5654,7 +5884,7 @@ function App() {
           clearScrollback: clearTerminalScrollback,
           scrollTop: () => instance?.terminal.scrollToTop(),
           scrollBottom: () => instance?.terminal.scrollToBottom(),
-          setSyntax: (mode) => chooseTerminalSyntax(id, mode),
+          setSyntax: chooseTerminalSyntax,
           runMacro: () => setMacrosOpen(true),
           recordMacro: startMacroRecording,
           saveToFile: () => void saveTerminalOutput(id),
@@ -5803,6 +6033,10 @@ function requestFromSavedSession(session: SavedSession, catalog: SavedSession[],
 }
 
 function toSessionListItem(session: SavedSession): SessionListItem {
+  const kube = kubeDetails(session);
+  if (kube) {
+    return { id: session.id, name: session.name, detail: `${kube.context} · ${kube.namespace || "default"}`, type: "K8S", folder: session.folder ?? "Unfiled", active: false, favorite: session.favorite, tags: session.tags, lastUsedAt: session.last_used_at };
+  }
   if (session.protocol === "LOCAL") {
     return { id: session.id, name: session.name, detail: "Local shell · localhost", type: "LOCAL", folder: session.folder ?? "Local terminals", active: true, favorite: session.favorite, tags: session.tags, lastUsedAt: session.last_used_at };
   }
@@ -5973,7 +6207,17 @@ function SessionBatchEditor({ sessions, onClose, onSave }: {
 
 function SessionRow({ name, detail, type, active, favorite, accent = "default", onMenu, onSelect, onSftp, onEdit, onDuplicate, onDelete, onToggleFavorite }: SessionListItem & { accent?: SessionAccent; onMenu?: (event: ReactMouseEvent) => void; onSelect: () => void; onSftp?: () => void; onEdit?: () => void; onDuplicate?: () => void; onDelete?: () => void; onToggleFavorite: () => void }) {
   const { hue, label } = sessionAccentOptions[accent];
-  return <div onContextMenu={onMenu} className={`session-row ${active ? "active" : ""}`} style={hue ? { "--session-accent": hue } as CSSProperties : undefined} title={hue ? `${name} · ${detail} · ${label}` : `${name} · ${detail}`}><button className="session-row-main" onClick={(event) => { if (event.detail === 0) onSelect(); }} onDoubleClick={onSelect}><span className={`session-icon ${type === "LOCAL" ? "local" : type === "WEB" ? "web" : "remote"}`}>{type === "LOCAL" ? <TerminalIcon size={14} /> : type === "WEB" ? <Globe size={14} /> : <Server size={14} />}</span><span className="session-copy"><strong>{name}</strong><small>{detail}</small></span>{type !== "SSH" && type !== "LOCAL" && <span className="session-type">{type}</span>}</button><div className="session-row-actions">{onSftp && <button className="session-action" onClick={onSftp} aria-label={`Open SFTP for ${name}`} title="Connect and open SFTP files"><FolderOpen size={12} /></button>}{onEdit && <button className="session-action" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit session"><Pencil size={12} /></button>}{onDuplicate && <button className="session-action" onClick={onDuplicate} aria-label={`Duplicate ${name}`} title="Duplicate session"><Copy size={12} /></button>}{onDelete && <button className="session-action danger" onClick={onDelete} aria-label={`Delete ${name}`} title="Delete session"><Trash2 size={12} /></button>}<button className={`session-favorite ${favorite ? "selected" : ""}`} onClick={onToggleFavorite} aria-label={`${favorite ? "Remove" : "Add"} ${name} ${favorite ? "from" : "to"} favorites`} title={favorite ? "Remove from favorites" : "Add to favorites"}><Star size={13} fill={favorite ? "currentColor" : "none"} /></button></div></div>;
+  return <div onContextMenu={onMenu} className={`session-row ${active ? "active" : ""}`} style={hue ? { "--session-accent": hue } as CSSProperties : undefined} title={hue ? `${name} · ${detail} · ${label}` : `${name} · ${detail}`}><button className="session-row-main" onClick={(event) => { if (event.detail === 0) onSelect(); }} onDoubleClick={onSelect}><span className={`session-icon ${type === "LOCAL" ? "local" : type === "WEB" ? "web" : "remote"} type-${type.toLowerCase()}`}><SessionTypeIcon type={type} /></span><span className="session-copy"><strong>{name}</strong><small>{detail}</small></span>{type !== "SSH" && type !== "LOCAL" && <span className="session-type">{type}</span>}</button><div className="session-row-actions">{onSftp && <button className="session-action" onClick={onSftp} aria-label={`Open SFTP for ${name}`} title="Connect and open SFTP files"><FolderOpen size={12} /></button>}{onEdit && <button className="session-action" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit session"><Pencil size={12} /></button>}{onDuplicate && <button className="session-action" onClick={onDuplicate} aria-label={`Duplicate ${name}`} title="Duplicate session"><Copy size={12} /></button>}{onDelete && <button className="session-action danger" onClick={onDelete} aria-label={`Delete ${name}`} title="Delete session"><Trash2 size={12} /></button>}<button className={`session-favorite ${favorite ? "selected" : ""}`} onClick={onToggleFavorite} aria-label={`${favorite ? "Remove" : "Add"} ${name} ${favorite ? "from" : "to"} favorites`} title={favorite ? "Remove from favorites" : "Add to favorites"}><Star size={13} fill={favorite ? "currentColor" : "none"} /></button></div></div>;
+}
+
+const MAX_REMEMBERED_SESSIONS = 40;
+
+/** Stores the newest value and forgets the oldest session once the limit is reached. */
+function rememberBounded<Value>(cache: Map<string, Value>, key: string, value: Value): void {
+  cache.delete(key);
+  cache.set(key, value);
+  const oldest = cache.keys().next().value;
+  if (cache.size > MAX_REMEMBERED_SESSIONS && oldest !== undefined) cache.delete(oldest);
 }
 
 const MONITOR_BAR_INTERVAL_SECONDS = 4;
@@ -6820,7 +7064,7 @@ function formatDuration(seconds?: number | null) {
   return `${minutes}m`;
 }
 
-type MenuItem = { label: string; hint?: string; disabled?: boolean; onSelect: () => void };
+type MenuItem = { label: string; hint?: string; disabled?: boolean; onSelect: () => void; pinned?: boolean; onTogglePin?: () => void };
 
 function MenuButton({ label, items, className, buttonRef, children }: { label: string; items: MenuItem[]; className?: string; buttonRef?: RefObject<HTMLButtonElement | null>; children: ReactNode }) {
   const ownRef = useRef<HTMLButtonElement>(null);
@@ -6842,7 +7086,10 @@ function MenuButton({ label, items, className, buttonRef, children }: { label: s
         const index = enabled.indexOf(document.activeElement as HTMLButtonElement);
         enabled[(index + (event.key === "ArrowDown" ? 1 : enabled.length - 1)) % enabled.length]?.focus();
       }}>
-      {items.map((item, index) => <button key={item.label} type="button" role="menuitem" autoFocus={index === items.findIndex((entry) => !entry.disabled)} disabled={item.disabled} onClick={() => { close(true); item.onSelect(); }}>{item.label}{item.hint && <kbd>{item.hint}</kbd>}</button>)}
+      {items.map((item, index) => <div key={item.label} className={item.onTogglePin ? "menu-row has-pin" : "menu-row"}>
+        <button type="button" role="menuitem" autoFocus={index === items.findIndex((entry) => !entry.disabled)} disabled={item.disabled} onClick={() => { close(true); item.onSelect(); }}>{item.label}{item.hint && <kbd>{item.hint}</kbd>}</button>
+        {item.onTogglePin && <button type="button" role="menuitemcheckbox" aria-checked={item.pinned} className={item.pinned ? "menu-pin pinned" : "menu-pin"} aria-label={`${item.pinned ? "Unpin" : "Pin"} ${item.label} ${item.pinned ? "from" : "to"} the toolbar`} title={item.pinned ? "Unpin from toolbar" : "Pin to toolbar"} onClick={item.onTogglePin}>{item.pinned ? <PinOff size={13} /> : <Pin size={13} />}</button>}
+      </div>)}
     </div>, ref.current?.closest(".app-shell") ?? document.body)}
   </>;
 }
@@ -7266,8 +7513,6 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
   const isSsh = session.protocol === "SSH";
   const isLocal = session.protocol === "LOCAL";
   const isRemoteDesktop = session.protocol === "RDP" || session.protocol === "VNC";
-  const nativeRdpClipboardAvailable = session.protocol === "RDP" && supportsNativeRdpClipboard();
-  const remoteDesktopClipboardAvailable = session.protocol === "VNC" || nativeRdpClipboardAvailable;
   const supportsStartup = isSsh || isLocal;
   const hasEndpoint = !isLocal && session.protocol !== "SERIAL";
   const supportsUsername = isSsh || isRemoteDesktop;
@@ -7278,7 +7523,7 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
   const [desktopWidth, setDesktopWidth] = useState(String(session.remote_desktop_profile?.width ?? 1280));
   const [desktopHeight, setDesktopHeight] = useState(String(session.remote_desktop_profile?.height ?? 720));
   const [desktopColorDepth, setDesktopColorDepth] = useState(String(session.remote_desktop_profile?.color_depth ?? 32));
-  const [desktopClipboardEnabled, setDesktopClipboardEnabled] = useState((session.remote_desktop_profile?.clipboard_enabled ?? false) && remoteDesktopClipboardAvailable);
+  const [desktopClipboardEnabled, setDesktopClipboardEnabled] = useState((session.remote_desktop_profile?.clipboard_enabled ?? false));
   const [vncQuality, setVncQuality] = useState<NonNullable<SavedSession["remote_desktop_profile"]>["vnc_quality"]>(session.remote_desktop_profile?.vnc_quality ?? "balanced");
   const [allowInsecureVnc, setAllowInsecureVnc] = useState(session.remote_desktop_profile?.allow_insecure_vnc ?? false);
   const [desktopReconnectEnabled, setDesktopReconnectEnabled] = useState(session.remote_desktop_profile?.reconnect_enabled ?? true);
@@ -7530,9 +7775,9 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
               <input type="checkbox" checked={allowInsecureVnc} onChange={(event) => setAllowInsecureVnc(event.target.checked)} />
               <span>Allow unencrypted VNC over TCP <small>explicit opt-in · use an SSH tunnel or TLS-capable VNC server when possible</small></span>
             </label>}
-            {isRemoteDesktop && <label className="quick-connect-wide quick-connect-check-row">
-              <input type="checkbox" checked={desktopClipboardEnabled} disabled={!remoteDesktopClipboardAvailable} onChange={(event) => setDesktopClipboardEnabled(event.target.checked)} />
-              <span>Enable clipboard redirection <small>{session.protocol === "VNC" ? "opt-in · local Latin-1 helper path" : nativeRdpClipboardAvailable ? "opt-in · native Windows backend" : "Windows only · unavailable in this build"}</small></span>
+            {session.protocol === "VNC" && <label className="quick-connect-wide quick-connect-check-row">
+              <input type="checkbox" checked={desktopClipboardEnabled} onChange={(event) => setDesktopClipboardEnabled(event.target.checked)} />
+              <span>Enable clipboard redirection <small>opt-in · local Latin-1 helper path</small></span>
             </label>}
             <label className="quick-connect-wide quick-connect-check-row">
               <input type="checkbox" checked={desktopReconnectEnabled} onChange={(event) => setDesktopReconnectEnabled(event.target.checked)} />
@@ -7596,7 +7841,7 @@ function SessionEditor({ session, savedAccent, savedRunWithoutAsking, onClose, o
   );
 }
 
-function SettingsModal({ settings, terminalAppearance, error, portableVaultStatus, onClose, onSave, onReset, onExport, onImport, onExportDiagnostics, onPortableCreate, onPortableUnlock, onPortableLock }: { settings: AppSettings; terminalAppearance: TerminalPreferences; error: string | null; portableVaultStatus: PortableVaultStatus | null; onClose: () => void; onSave: (settings: AppSettings, appearance: TerminalPreferences) => void; onReset: () => void; onExport: () => Promise<void>; onImport: () => Promise<void>; onExportDiagnostics: () => Promise<void>; onPortableCreate: (passphrase: string) => Promise<void>; onPortableUnlock: (passphrase: string) => Promise<void>; onPortableLock: () => Promise<void> }) {
+function SettingsModal({ settings, colorTheme, terminalAppearance, error, portableVaultStatus, onClose, onSave, onReset, onExport, onImport, onExportDiagnostics, onPortableCreate, onPortableUnlock, onPortableLock }: { settings: AppSettings; colorTheme: ColorTheme; terminalAppearance: TerminalPreferences; error: string | null; portableVaultStatus: PortableVaultStatus | null; onClose: () => void; onSave: (settings: AppSettings, appearance: TerminalPreferences) => void; onReset: () => void; onExport: () => Promise<void>; onImport: () => Promise<void>; onExportDiagnostics: () => Promise<void>; onPortableCreate: (passphrase: string) => Promise<void>; onPortableUnlock: (passphrase: string) => Promise<void>; onPortableLock: () => Promise<void> }) {
   const [theme, setTheme] = useState(settings.general.theme);
   const [confirmMultilinePaste, setConfirmMultilinePaste] = useState(settings.general.confirmMultilinePaste);
   const [fontSize, setFontSize] = useState(String(settings.appearance.fontSize));
@@ -7691,6 +7936,8 @@ function SettingsModal({ settings, terminalAppearance, error, portableVaultStatu
           </div>
         </div>
 
+        <HighlightSettingsFields value={appearance.highlight} theme={terminalThemes[appearance.palette === "follow" ? colorTheme : appearance.palette]} onChange={(highlight) => setAppearance((current) => ({ ...current, highlight }))} />
+
         <div className="settings-section">
           <span className="settings-section-label">SSH resilience</span>
           <div className="settings-grid">
@@ -7739,7 +7986,7 @@ function splitHostQuery(query: string): { username: string; host: string } {
   return at > 0 ? { username: query.slice(0, at), host: query.slice(at + 1) } : { username: "", host: query };
 }
 
-function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, startOnBrowser = false, onOpenWeb, onClose, onConnectSsh, onConnectTelnet, onConnectSerial, onConnectRemoteDesktop }: { initialHost?: string; error: string | null; allowBrowser?: boolean; startOnBrowser?: boolean; onOpenWeb?: (url: string, title: string) => void; onClose: () => void; onConnectSsh: (request: SshConnectRequest) => void; onConnectTelnet: (request: TelnetConnectRequest) => void; onConnectSerial: (request: SerialConnectRequest) => void; onConnectRemoteDesktop: (request: RemoteDesktopConnectRequest) => void }) {
+function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, startOnBrowser = false, onKubernetes, onOpenWeb, onClose, onConnectSsh, onConnectTelnet, onConnectSerial, onConnectRemoteDesktop }: { initialHost?: string; error: string | null; allowBrowser?: boolean; startOnBrowser?: boolean; onKubernetes?: () => void; onOpenWeb?: (url: string, title: string) => void; onClose: () => void; onConnectSsh: (request: SshConnectRequest) => void; onConnectTelnet: (request: TelnetConnectRequest) => void; onConnectSerial: (request: SerialConnectRequest) => void; onConnectRemoteDesktop: (request: RemoteDesktopConnectRequest) => void }) {
   const hostInput = useRef<HTMLInputElement>(null);
   const [uri, setUri] = useState("");
   const [uriError, setUriError] = useState<string | null>(null);
@@ -7790,7 +8037,6 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
   const [parity, setParity] = useState<SerialConnectRequest["parity"]>("none");
   const [flowControl, setFlowControl] = useState<SerialConnectRequest["flowControl"]>("none");
   const [lineEnding, setLineEnding] = useState<SerialConnectRequest["lineEnding"]>("cr-lf");
-  const nativeRdpClipboardAvailable = supportsNativeRdpClipboard();
 
   const applyUri = () => {
     try {
@@ -7895,7 +8141,7 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
         height: Number(desktopHeight),
         colorDepth: Number(desktopColorDepth),
         audioEnabled: false,
-        clipboardEnabled: desktopClipboardEnabled && (protocol === "vnc" || nativeRdpClipboardAvailable),
+        clipboardEnabled: desktopClipboardEnabled && protocol === "vnc",
         vncQuality,
         allowInsecureVnc: protocol === "vnc" && allowInsecureVnc,
         reconnectEnabled: desktopReconnectEnabled,
@@ -7979,6 +8225,7 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
               <select
                 value={protocol}
                 onChange={(event) => {
+                  if (event.target.value === "kubernetes") { onKubernetes?.(); return; }
                   const next = event.target.value as "ssh" | "telnet" | "serial" | "web" | DesktopProtocol;
                   setProtocol(next);
                   setAllowInsecureVnc(false);
@@ -7992,6 +8239,7 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
                 <option value="vnc">VNC · experimental</option>
                 <option value="serial">Serial device</option>
                 {allowBrowser && <option value="web">Browser · saved web page</option>}
+                {allowBrowser && <option value="kubernetes">Kubernetes · kubeconfig</option>}
               </select>
             </label>
 
@@ -8228,9 +8476,9 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
                       <input type="checkbox" checked={allowInsecureVnc} onChange={(event) => setAllowInsecureVnc(event.target.checked)} />
                       <span>Allow unencrypted VNC over TCP <small>explicit opt-in · use an SSH tunnel or TLS-capable VNC server when possible</small></span>
                     </label>}
-                    {(protocol === "rdp" || protocol === "vnc") && <label className="quick-connect-wide quick-connect-check-row">
-                      <input type="checkbox" checked={desktopClipboardEnabled} disabled={protocol === "rdp" && !nativeRdpClipboardAvailable} onChange={(event) => setDesktopClipboardEnabled(event.target.checked)} />
-                      <span>Enable clipboard redirection <small>{protocol === "vnc" ? "opt-in · local Latin-1 helper path" : nativeRdpClipboardAvailable ? "opt-in · native Windows backend" : "Windows only · unavailable in this build"}</small></span>
+                    {protocol === "vnc" && <label className="quick-connect-wide quick-connect-check-row">
+                      <input type="checkbox" checked={desktopClipboardEnabled} onChange={(event) => setDesktopClipboardEnabled(event.target.checked)} />
+                      <span>Enable clipboard redirection <small>opt-in · local Latin-1 helper path</small></span>
                     </label>}
                     <label className="quick-connect-wide quick-connect-check-row">
                       <input type="checkbox" checked={desktopReconnectEnabled} onChange={(event) => setDesktopReconnectEnabled(event.target.checked)} />
