@@ -1,3 +1,4 @@
+use crate::output::{PacedOutput, push_pending_output};
 use mobarust_core::{
     MAX_SERVER_ALIVE_INTERVAL_SECONDS, MAX_SSH_JUMP_HOSTS, TerminalInputError, TransferEvent,
     TransferLifecycle, TransferState, Utf8OutputDecoder, validate_terminal_input,
@@ -39,7 +40,6 @@ const SESSION_OPERATION_BUSY: &str =
 const QUEUED_COMMAND_CANCELLED: &str =
     "SSH session changed or closed before this queued action ran; retry explicitly";
 const OUTPUT_BUFFER_BYTES: usize = 32 * 1024;
-const PENDING_OUTPUT_CHUNKS: usize = 32;
 const TRANSFER_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const TRANSFER_PROGRESS_MIN_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_SSH_RECONNECT_ATTEMPTS: u8 = 3;
@@ -1741,10 +1741,7 @@ impl SshManager {
                 return;
             }
             if !state.attached {
-                if state.pending_output.len() == PENDING_OUTPUT_CHUNKS {
-                    state.pending_output.remove(0);
-                }
-                state.pending_output.push(data);
+                push_pending_output(&mut state.pending_output, data);
                 return;
             }
             data
@@ -2639,16 +2636,59 @@ async fn run_shell_once(
     size: &mut watch::Receiver<(u32, u32)>,
     workers: &mut JoinSet<()>,
 ) -> ShellRunResult {
+    let mut output = PacedOutput::new(OUTPUT_BUFFER_BYTES);
+    let result = drive_shell(
+        app,
+        manager,
+        terminal_id,
+        connection,
+        reader,
+        writer,
+        commands,
+        close,
+        size,
+        workers,
+        &mut output,
+    )
+    .await;
+    if let Some(bytes) = output.flush(Instant::now()) {
+        manager.emit_output(app, terminal_id, &bytes);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_shell(
+    app: &AppHandle,
+    manager: &SshManager,
+    terminal_id: &str,
+    connection: &Arc<SshConnection>,
+    reader: &mut mobarust_ssh::SshShellReader,
+    writer: &mobarust_ssh::SshShellWriter,
+    commands: &mut mpsc::Receiver<SshCommand>,
+    close: &mut watch::Receiver<bool>,
+    size: &mut watch::Receiver<(u32, u32)>,
+    workers: &mut JoinSet<()>,
+    output: &mut PacedOutput,
+) -> ShellRunResult {
     loop {
         if *close.borrow() || *manager.shutdown.borrow() {
             return ShellRunResult::Closed;
         }
+        let due = output.due();
         tokio::select! {
-            output = reader.next_output() => {
-                match output {
+            _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some() => {
+                if let Some(bytes) = output.flush(Instant::now()) {
+                    manager.emit_output(app, terminal_id, &bytes);
+                }
+            }
+            received = reader.next_output() => {
+                match received {
                     None => return ShellRunResult::Lost("SSH shell channel closed".into()),
                     Some(Ok(SshOutput::Stdout(bytes) | SshOutput::Stderr(bytes))) => {
-                        manager.emit_output(app, terminal_id, &bytes);
+                        for bytes in output.push(&bytes, Instant::now()) {
+                            manager.emit_output(app, terminal_id, &bytes);
+                        }
                     }
                     Some(Ok(SshOutput::ExitStatus(_))) => return ShellRunResult::Closed,
                     Some(Ok(SshOutput::Control)) => {}
@@ -2686,6 +2726,11 @@ async fn run_shell_once(
                 };
                 match command {
                     Some(SshCommand::Write(data)) => {
+                        // Output during the write is shown directly, so what
+                        // is waiting has to go first.
+                        if let Some(bytes) = output.flush(Instant::now()) {
+                            manager.emit_output(app, terminal_id, &bytes);
+                        }
                         if let Err(result) = run_shell_operation(writer.write(&data), reader, close,
                             |bytes| manager.emit_output(app, terminal_id, bytes)).await {
                             return result;
@@ -2711,6 +2756,9 @@ async fn run_shell_once(
                     return ShellRunResult::Closed;
                 }
                 let (cols, rows) = *size.borrow_and_update();
+                if let Some(bytes) = output.flush(Instant::now()) {
+                    manager.emit_output(app, terminal_id, &bytes);
+                }
                 if let Err(result) = run_shell_operation(writer.resize(cols, rows), reader, close,
                     |bytes| manager.emit_output(app, terminal_id, bytes)).await {
                     return result;
@@ -2729,19 +2777,10 @@ async fn list_remote_directory(
     connection: &SshConnection,
     path: String,
 ) -> Result<Vec<mobarust_ssh::RemoteEntry>, String> {
-    let sftp = connection
-        .open_sftp()
+    connection
+        .list_directory(path)
         .await
-        .map_err(|error| error.to_string())?;
-    // List the resolved absolute path so the file panel can show where it is;
-    // a path the server cannot resolve is listed as typed to keep its error.
-    let resolved = sftp.canonicalize(path.clone()).await.unwrap_or(path);
-    let result = sftp
-        .read_dir(resolved)
-        .await
-        .map_err(|error| error.to_string());
-    let _ = sftp.close().await;
-    result
+        .map_err(|error| error.to_string())
 }
 
 async fn read_remote_text_file(

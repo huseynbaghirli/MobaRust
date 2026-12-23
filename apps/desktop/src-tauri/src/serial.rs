@@ -1,3 +1,4 @@
+use crate::output::push_pending_output;
 use mobarust_core::{
     ConnectionState, TerminalInputError, Utf8OutputDecoder, validate_terminal_input,
 };
@@ -15,7 +16,6 @@ use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
 const COMMAND_CAPACITY: usize = 64;
-const PENDING_OUTPUT_CHUNKS: usize = 32;
 // ponytail: one enumeration worker; raise only after validating driver concurrency on each OS.
 const SERIAL_ENUMERATION_WORKERS: usize = 1;
 const SERIAL_ENUMERATION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -234,10 +234,7 @@ impl SerialManager {
             if state.attached {
                 true
             } else {
-                state.pending_output.push(data.clone());
-                if state.pending_output.len() > PENDING_OUTPUT_CHUNKS {
-                    state.pending_output.remove(0);
-                }
+                push_pending_output(&mut state.pending_output, data.clone());
                 false
             }
         } else {
@@ -302,6 +299,8 @@ where
         .map_err(SerialManagerError::Transport)
 }
 
+const READ_BYTES: usize = 16 * 1024;
+
 async fn run_serial_session(
     manager: SerialManager,
     app: AppHandle,
@@ -311,9 +310,13 @@ async fn run_serial_session(
 ) {
     manager.emit_state(&app, &terminal_id, SerialSessionState::Connected, None);
     let mut output_decoder = Utf8OutputDecoder::default();
+    // One read stays in flight across commands. Dropping it when a key is typed
+    // would lose the device bytes its worker has already taken from the port.
+    let mut pending_read = Box::pin(connection.read(READ_BYTES));
     let reason = 'session: loop {
         tokio::select! {
-            read = connection.read(16 * 1024), if connection.state() == ConnectionState::Connected => {
+            read = &mut pending_read, if connection.state() == ConnectionState::Connected => {
+                pending_read.set(connection.read(READ_BYTES));
                 match read {
                     Ok(bytes) if bytes.is_empty() => continue,
                     Ok(bytes) => {
@@ -361,6 +364,7 @@ async fn run_serial_session(
                         manager.emit_state(&app, &terminal_id, SerialSessionState::Reconnecting, None);
                         match connection.reconnect().await {
                             Ok(()) => {
+                                pending_read.set(connection.read(READ_BYTES));
                                 let tail = output_decoder.finish();
                                 if !tail.is_empty() {
                                     manager.publish_output(&app, &terminal_id, tail);

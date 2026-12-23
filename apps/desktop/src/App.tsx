@@ -1,4 +1,4 @@
-import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type UIEvent as ReactUIEvent, type WheelEvent as ReactWheelEvent } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type UIEvent as ReactUIEvent, type WheelEvent as ReactWheelEvent } from "react";
 import type { RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -45,7 +45,7 @@ import { cachedTheme, terminalAppearanceFromPrefs, terminalFonts, terminalPalett
 import { boundedRemoteDesktopSize, enqueueRemoteDesktopPointer, mapRemoteDesktopPoint, remoteDesktopKeyCode, remoteDesktopKeyState, remoteDesktopPointerPoint, remoteDesktopSizeChanged, type RemoteDesktopPointerQueueItem, type RemoteDesktopPoint, type RemoteDesktopSize } from "./remote-desktop-input";
 import { isRemoteMonitorRefreshInterval, REMOTE_MONITOR_REFRESH_INTERVALS } from "./remote-monitor";
 import { remoteChildPath, remoteParentPath } from "./remote-path";
-import { fileBadge, opensAsText, runsCodeWhenOpened } from "./file-types";
+import { fileBadge, isSafeToOpen, opensAsText } from "./file-types";
 import { TerminalContextMenu } from "./TerminalContextMenu";
 import { cleanHighlightWords, highlightSettingsFromPrefs, type HighlightSettings, type SyntaxMode } from "./terminal-syntax";
 import { attachTerminalHighlighter } from "./terminal-highlighter";
@@ -60,7 +60,7 @@ import { parseFolderStyles, renameKeys, renameList, renamedPath, type FolderStyl
 import { quoteRemotePromptPath } from "./remote-prompt";
 import { dropHitsPanel, MAX_DROPPED_UPLOADS, normalizeDroppedUploadPaths } from "./transfer-input";
 import desktopPackage from "../package.json";
-import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inFolder, normalizeFolder, pushClosed, readUiPref, resolveGroupName, runBounded, sshSessionIdsByFolder, writeUiPref, groupHue, parsePinnedGroups, parseRestoredTabs, SFTP_DOCK_DEFAULT, SFTP_DOCK_MAX, SFTP_DOCK_MIN, parseSessionAccents, sessionAccentOptions, type SessionAccent, preapproveStartup, startupPreapproved } from "./workspace-layout";
+import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inAnyFolder, inFolder, normalizeFolder, pushClosed, readUiPref, resolveGroupName, runBounded, sshSessionIdsByFolder, writeUiPref, groupHue, MAX_PINNED_GROUPS, parsePinnedGroups, parseRestoredTabs, SFTP_DOCK_DEFAULT, SFTP_DOCK_MAX, SFTP_DOCK_MIN, parseSessionAccents, sessionAccentOptions, type SessionAccent, preapproveStartup, startupPreapproved } from "./workspace-layout";
 import { MobaXtermImportDialog } from "./MobaXtermImportDialog";
 import { Modal } from "./Modal";
 import { ToolsModal, type ToolTab } from "./ToolsModal";
@@ -329,6 +329,7 @@ type TerminalPasteSource = string | (() => Promise<string>);
 type TerminalPreferences = TerminalAppearance & { rightClickPaste: boolean; highlight: HighlightSettings };
 
 type TerminalViewportProps = {
+  detached: boolean;
   label: string;
   theme: ITheme;
   workspaceId: string;
@@ -377,7 +378,7 @@ type WorkspaceTerminal = {
 };
 
 type ReopenSpec = { kind: "ssh"; request: SshConnectRequest; label: string; origin?: TerminalOrigin } | { kind: "local"; target: LocalTerminalTarget; label: string; savedId?: string };
-type TerminalOrigin = { hue?: string; savedId?: string };
+type TerminalOrigin = { pinned?: boolean; hue?: string; savedId?: string };
 // Persisted for "Restore tabs on next launch": saved-session ids and plain local shells only, never hosts or credentials.
 type RestorableTab = { savedId: string; label: string } | { shell?: LocalShell; cwd?: string; label: string };
 type GroupRunItem = { id: string; name: string; status: "queued" | "connecting" | "new server" | "connected" | "failed" | "cancelled"; error?: SshConnectFailure };
@@ -534,6 +535,7 @@ type OpenSshImportReport = {
 type SessionImportReport = {
   importedCount: number;
   skipped: string[];
+  adjusted: string[];
 };
 
 type SessionListProblem = { message: string; canRestore: boolean };
@@ -846,7 +848,7 @@ function auditProtocol(protocol: string | null | undefined): AuditProtocol | nul
     : null;
 }
 
-function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessionId, remoteProtocol, localTarget, fontSize, fontFamily, scrollbackLines, cursorBlink, copyOnSelect, confirmMultilinePaste, rightClickPaste, highlight, onStatusChange, onNativeTerminalId, onInput, onTerminalPaste, onTerminalReady, onTerminalDisposed, onSearchResults, onTitleChange, onBell }: TerminalViewportProps) {
+function TerminalViewport({ detached, label, theme, workspaceId, instanceKey, remoteSessionId, remoteProtocol, localTarget, fontSize, fontFamily, scrollbackLines, cursorBlink, copyOnSelect, confirmMultilinePaste, rightClickPaste, highlight, onStatusChange, onNativeTerminalId, onInput, onTerminalPaste, onTerminalReady, onTerminalDisposed, onSearchResults, onTitleChange, onBell }: TerminalViewportProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalIdRef = useRef<string | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -857,6 +859,15 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
   const highlightRef = useRef(highlight);
   const highlighterRef = useRef<ReturnType<typeof attachTerminalHighlighter> | null>(null);
   useEffect(() => { highlightRef.current = highlight; highlighterRef.current?.configure(highlight); }, [highlight]);
+  const sentSizeRef = useRef("");
+  // While a tab is in its own window, only that window answers and sizes the shell.
+  const detachedRef = useRef(detached);
+  useEffect(() => {
+    detachedRef.current = detached;
+    if (detached) return;
+    sentSizeRef.current = "";
+    fitTerminalRef.current?.();
+  }, [detached]);
   const copyOnSelectRef = useRef(copyOnSelect);
   useEffect(() => { copyOnSelectRef.current = copyOnSelect; }, [copyOnSelect]);
 
@@ -937,15 +948,15 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
     ));
     onTerminalReady(workspaceId, terminal, searchAddon);
 
-    let sentSize = "";
+    sentSizeRef.current = "";
     const fit = () => {
       // A hidden tab has no size of its own; it is fitted when it is shown again.
-      if (host.clientWidth === 0 || host.clientHeight === 0) return;
+      if (detachedRef.current || host.clientWidth === 0 || host.clientHeight === 0) return;
       fitAddon.fit();
       const terminalId = terminalIdRef.current;
       const size = `${terminalId}:${terminal.cols}x${terminal.rows}`;
-      if (IS_TAURI && terminalId && remoteProtocol !== "serial" && size !== sentSize) {
-        sentSize = size;
+      if (IS_TAURI && terminalId && remoteProtocol !== "serial" && size !== sentSizeRef.current) {
+        sentSizeRef.current = size;
         const resizeCommand = remoteProtocol === "ssh" ? "ssh_resize" : remoteProtocol === "telnet" ? "telnet_resize" : "terminal_resize";
         void invoke(resizeCommand, {
           terminalId,
@@ -961,6 +972,7 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
     const initialFitFrame = window.requestAnimationFrame(fit);
 
     const input = listenTerminalInput(terminal, (data, fromUser) => {
+      if (detachedRef.current) return;
       const terminalId = terminalIdRef.current;
       if (!IS_TAURI) {
         if (fromUser) terminal.write(data.replace(/\r/g, "\r\n"));
@@ -1025,7 +1037,7 @@ function TerminalViewport({ label, theme, workspaceId, instanceKey, remoteSessio
           } else if (state === "reconnecting") {
             reportStateError("reconnecting", error);
             if (!error) hasReportedRemoteError = false;
-            sentSize = "";
+            sentSizeRef.current = "";
             onStatusChange(workspaceId, "reconnecting");
           } else if (state === "failed") {
             reportStateError("failed", error);
@@ -1254,7 +1266,9 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
     const frames = new RemoteFramebufferQueue(
       async (generation) => {
         const sessionId = sessionIdRef.current;
-        if (disposed || !sessionId) return new ArrayBuffer(0);
+        // A hidden tab leaves its picture waiting; the helper then stays quiet
+        // until the tab is shown and the newest picture is fetched.
+        if (disposed || !sessionId || host.clientWidth === 0) return new ArrayBuffer(0);
         return invoke<ArrayBuffer>("remote_desktop_framebuffer", { sessionId, generation });
       },
       ({ width, height, pixels }) => {
@@ -1383,7 +1397,12 @@ function RemoteDesktopViewport({ workspaceId, instanceKey, request, onStatusChan
     const syncFullscreen = () => setIsFullscreen(document.fullscreenElement === frameRef.current);
     document.addEventListener("fullscreenchange", syncFullscreen);
 
-    const observer = new ResizeObserver(sendResize);
+    let shown = host.clientWidth > 0;
+    const observer = new ResizeObserver(() => {
+      if (!shown && host.clientWidth > 0) frames.refresh();
+      shown = host.clientWidth > 0;
+      sendResize();
+    });
     observer.observe(host);
     void boot();
 
@@ -1801,6 +1820,10 @@ function App() {
   type TreeMenu = { kind: "folder"; path: string; x: number; y: number } | { kind: "session"; id: string; x: number; y: number } | { kind: "root"; x: number; y: number };
   const [treeMenu, setTreeMenu] = useState<TreeMenu | null>(null);
   const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number; inTerminal?: boolean } | null>(null);
+  const pinTab = useCallback((id: string) => {
+    pinnedTabsRef.current = [...pinnedTabsRef.current, id];
+    setPinnedTabs(pinnedTabsRef.current);
+  }, []);
   const [quickConnectType, setQuickConnectType] = useState<NewSessionType>("ssh");
   const { bookmarks: webBookmarks, save: saveWebBookmarks } = useWebBookmarks();
   const [editingWeb, setEditingWeb] = useState<WebBookmark | null>(null);
@@ -1834,11 +1857,18 @@ function App() {
   }, [sessionNotice]);
   useEffect(() => writeUiPref("collapsedFolders", JSON.stringify([...collapsedFolders])), [collapsedFolders]);
   const [pinnedGroups, setPinnedGroups] = useState<string[]>(() => parsePinnedGroups(readUiPref("pinnedGroups")));
-  const togglePinnedGroup = useCallback((path: string) => setPinnedGroups((current) => {
-    const next = current.includes(path) ? current.filter((item) => item !== path) : [...current, path];
+  const updatePinnedGroups = useCallback((change: (current: string[]) => string[]) => setPinnedGroups((current) => {
+    const next = change(current);
     writeUiPref("pinnedGroups", JSON.stringify(next));
     return next;
   }), []);
+  const togglePinnedGroup = useCallback((path: string) => {
+    if (!pinnedGroups.includes(path) && pinnedGroups.length >= MAX_PINNED_GROUPS) {
+      setSessionNotice(`Up to ${MAX_PINNED_GROUPS} folders can be favorites. Remove one first.`);
+      return;
+    }
+    updatePinnedGroups((current) => current.includes(path) ? current.filter((item) => item !== path) : [...current, path]);
+  }, [pinnedGroups, updatePinnedGroups]);
   const [folderStyles, setFolderStyles] = useState<FolderStyles>(() => parseFolderStyles(readUiPref("folderStyles")));
   const [editingFolder, setEditingFolder] = useState<string | null>(null);
   useEffect(() => writeUiPref("folderStyles", JSON.stringify(folderStyles)), [folderStyles]);
@@ -2075,6 +2105,7 @@ function App() {
     setConnectionError(null);
     setSessionNotice(null);
     showTerminalTab(terminal.id);
+    return terminal.id;
   }, [showTerminalTab]);
 
   const openWebTab = useCallback((url: string, title: string) => {
@@ -2192,7 +2223,10 @@ function App() {
   const handleTerminalTitle = useCallback((workspaceId: string, title: string) => {
     const safeTitle = sanitizeTerminalTitle(title);
     if (!safeTitle) return;
-    setTerminalTabs((current) => current.map((terminal) => terminal.id === workspaceId && !terminal.pinnedLabel ? { ...terminal, label: safeTitle } : terminal));
+    // Shells send the same title again with every prompt.
+    setTerminalTabs((current) => current.some((terminal) => terminal.id === workspaceId && !terminal.pinnedLabel && terminal.label !== safeTitle)
+      ? current.map((terminal) => terminal.id === workspaceId ? { ...terminal, label: safeTitle } : terminal)
+      : current);
   }, []);
 
   const renameTerminal = useCallback(async (workspaceId: string) => {
@@ -2247,9 +2281,17 @@ function App() {
     }
   }, [settings.appearance.fontSize, terminalFont, terminalTabs, terminalTheme]);
 
+  // Terminal text handed to a window of an earlier run is of no use any more.
+  useEffect(() => {
+    for (const key of Object.keys(window.localStorage)) if (key.startsWith(DETACH_STORAGE_PREFIX)) window.localStorage.removeItem(key);
+  }, []);
+
   const reattachTab = useCallback((workspaceId: string) => {
     const nativeId = nativeTerminalIdsRef.current.get(workspaceId);
-    if (nativeId) void invoke("terminal_reattach", { terminalId: nativeId }).catch(() => undefined);
+    if (nativeId) {
+      window.localStorage.removeItem(DETACH_STORAGE_PREFIX + detachKey(nativeId));
+      void invoke("terminal_reattach", { terminalId: nativeId }).catch(() => undefined);
+    }
     setDetachedTabs((current) => current.filter((id) => id !== workspaceId));
   }, []);
 
@@ -2259,7 +2301,9 @@ function App() {
     let disposed = false;
     void listen<string>("tab://reattached", (event) => {
       const entry = [...nativeTerminalIdsRef.current.entries()].find(([, nativeId]) => detachKey(nativeId) === event.payload);
-      if (entry) setDetachedTabs((current) => current.filter((id) => id !== entry[0]));
+      if (!entry) return;
+      window.localStorage.removeItem(DETACH_STORAGE_PREFIX + detachKey(entry[1]));
+      setDetachedTabs((current) => current.filter((id) => id !== entry[0]));
       window.localStorage.removeItem(DETACH_STORAGE_PREFIX + event.payload);
     }).then((unlisten) => { if (disposed) unlisten(); else stop = unlisten; });
     return () => { disposed = true; stop?.(); };
@@ -2552,9 +2596,9 @@ function App() {
     return true;
   }, [pauseBroadcast, recordTerminalInput, writeTerminalInput]);
 
-  const findTerminalMatch = useCallback((direction: "next" | "previous", query = terminalSearchQuery) => {
+  const findTerminalMatch = useCallback((direction: "next" | "previous" | "typed") => {
     const instance = terminalInstancesRef.current.get(selectedTerminalIdRef.current);
-    const term = query.trim();
+    const term = terminalSearchQuery.trim();
     if (!instance || !term) {
       instance?.searchAddon.clearDecorations();
       setTerminalSearchResult({ resultIndex: -1, resultCount: 0 });
@@ -2572,13 +2616,9 @@ function App() {
       },
     };
     if (direction === "previous") instance.searchAddon.findPrevious(term, options);
-    else instance.searchAddon.findNext(term, options);
+    // While typing, a match that still fits stays selected.
+    else instance.searchAddon.findNext(term, { ...options, incremental: direction === "typed" });
   }, [terminalSearchCaseSensitive, terminalSearchQuery]);
-
-  const updateTerminalSearch = useCallback((query: string) => {
-    setTerminalSearchQuery(query);
-    findTerminalMatch("next", query);
-  }, [findTerminalMatch]);
 
   const closeTerminalSearch = useCallback(() => {
     terminalInstancesRef.current.get(selectedTerminalIdRef.current)?.searchAddon.clearDecorations();
@@ -2640,7 +2680,8 @@ function App() {
 
   useEffect(() => {
     setTerminalSearchResult({ resultIndex: -1, resultCount: 0 });
-    if (terminalSearchOpen && terminalSearchQuery.trim()) findTerminalMatch("next");
+    // An empty box clears the marks of the last search.
+    if (terminalSearchOpen) findTerminalMatch("typed");
   }, [findTerminalMatch, selectedTerminalId, terminalSearchOpen, terminalSearchQuery]);
 
   const rememberClosed = useCallback((terminal: WorkspaceTerminal | undefined) => {
@@ -2650,18 +2691,19 @@ function App() {
   }, []);
 
   const closeOtherTerminals = useCallback((keepId: string) => {
-    const kept = terminalTabs.find((terminal) => terminal.id === keepId);
-    if (!kept) return;
+    if (!terminalTabs.some((terminal) => terminal.id === keepId)) return;
+    const kept = terminalTabs.filter((terminal) => terminal.id === keepId || pinnedTabsRef.current.includes(terminal.id));
+    const keptIds = kept.map((terminal) => terminal.id);
     for (const terminal of terminalTabs) {
-      if (terminal.id === keepId) continue;
+      if (keptIds.includes(terminal.id)) continue;
       rememberClosed(terminal);
       nativeTerminalIdsRef.current.delete(terminal.id);
       terminalAuditStateRef.current.delete(terminal.id);
       terminalGenerationsRef.current.delete(terminal.id);
     }
-    setBroadcastTargetIds((current) => current.filter((id) => id === keepId));
-    if (broadcastTargetsRef.current?.some((id) => id !== keepId)) stopBroadcast();
-    setTerminalTabs([kept]);
+    setBroadcastTargetIds((current) => current.filter((id) => keptIds.includes(id)));
+    if (broadcastTargetsRef.current?.some((id) => !keptIds.includes(id))) stopBroadcast();
+    setTerminalTabs(kept);
     setActiveTerminalId(keepId);
     setTerminalLayout({ kind: "pane", terminalId: keepId });
   }, [rememberClosed, stopBroadcast, terminalTabs]);
@@ -3291,7 +3333,7 @@ function App() {
         remoteSessionId: response.terminalId,
         remoteProtocol: "ssh",
         remoteHost: response.host,
-        reopen: { kind: "ssh", request: reopenRequest, label: terminalLabel, origin },
+        reopen: { kind: "ssh", request: reopenRequest, label: terminalLabel, origin: origin && { ...origin, pinned: undefined } },
         hue: origin?.hue,
         savedId: origin?.savedId,
       });
@@ -3536,8 +3578,9 @@ function App() {
     try {
       const report = await invoke<SessionImportReport>("session_import", { payload: { json } });
       refreshSavedSessions();
-      const message = `Imported ${report.importedCount} session${report.importedCount === 1 ? "" : "s"}${report.skipped.length > 0 ? ` · ${report.skipped.length} skipped` : ""}.`;
-      setSessionNotice(report.skipped.length > 0 ? { message, details: report.skipped.slice(0, 20), total: report.skipped.length } : message);
+      const message = `Imported ${report.importedCount} session${report.importedCount === 1 ? "" : "s"}${report.skipped.length > 0 ? ` · ${report.skipped.length} skipped` : ""}${report.adjusted.length > 0 ? ` · ${report.adjusted.length} changed for safety` : ""}.`;
+      const details = [...report.skipped, ...report.adjusted];
+      setSessionNotice(details.length > 0 ? { message, details: details.slice(0, 20), total: details.length } : message);
       setConnectionError(null);
     } catch (error) {
       setConnectionError(`Session import failed: ${String(error)}`);
@@ -3710,11 +3753,7 @@ function App() {
         }
       }
       setCollapsedFolders((current) => new Set(renameList([...current], path, target)));
-      setPinnedGroups((current) => {
-        const next = renameList(current, path, target);
-        writeUiPref("pinnedGroups", JSON.stringify(next));
-        return next;
-      });
+      updatePinnedGroups((current) => renameList(current, path, target));
     }
     setFolderStyles((current) => {
       const moved = renaming ? renameKeys(current, path, target) : { ...current };
@@ -3725,7 +3764,7 @@ function App() {
     refreshSavedSessions();
     setEditingFolder(null);
     setSessionNotice(renaming ? `Renamed folder to ${target}.` : `Updated folder ${target}.`);
-  }, [refreshSavedSessions, savedSessions]);
+  }, [refreshSavedSessions, savedSessions, updatePinnedGroups]);
 
   const deleteSavedSession = useCallback(async (session: SavedSession) => {
     if (!IS_TAURI || !await confirmAction(`Delete saved session “${session.name}”?`)) return;
@@ -3741,8 +3780,8 @@ function App() {
   }, [editingSession?.id, refreshSavedSessions, updateSessionAccent]);
 
   const deleteSessionsBatch = useCallback(async (targets: SavedSession[], question: string, doneMessage: string) => {
-    if (!IS_TAURI || targets.length === 0) return;
-    if (!await confirmAction(question, "Delete saved sessions?", "Delete")) return;
+    if (!IS_TAURI || targets.length === 0) return false;
+    if (!await confirmAction(question, "Delete saved sessions?", "Delete")) return false;
     const failures: string[] = [];
     for (const session of targets) {
       try {
@@ -3756,18 +3795,24 @@ function App() {
     refreshSavedSessions();
     if (failures.length > 0) setConnectionError(`${failures.length} session${failures.length === 1 ? "" : "s"} could not be deleted. ${failures[0]}`);
     else setSessionNotice(doneMessage);
+    return failures.length === 0;
   }, [editingSession?.id, refreshSavedSessions, updateSessionAccent]);
 
   const deleteFolder = useCallback(async (path: string) => {
     const targets = savedSessions.filter((session) => inFolder(normalizeFolder(session.folder, ""), path));
-    if (targets.length === 0) {
+    const forgetFolder = () => {
       setFolderStyles((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !inFolder(key, path))));
+      // Saved web pages may still keep the folder alive, and then its star too.
+      if (!webBookmarks.some((item) => inFolder(normalizeFolder(item.folder, "Unfiled"), path))) updatePinnedGroups((current) => current.filter((item) => !inFolder(item, path)));
+    };
+    if (targets.length === 0) {
+      forgetFolder();
       setSessionNotice(`Removed empty folder ${path}.`);
       return;
     }
-    await deleteSessionsBatch(targets, `Delete folder “${path}” and the ${targets.length} saved session${targets.length === 1 ? "" : "s"} in it? This cannot be undone.`, `Deleted folder ${path} (${targets.length} session${targets.length === 1 ? "" : "s"}).`);
-    setFolderStyles((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !inFolder(key, path))));
-  }, [deleteSessionsBatch, savedSessions]);
+    const deleted = await deleteSessionsBatch(targets, `Delete folder “${path}” and the ${targets.length} saved session${targets.length === 1 ? "" : "s"} in it? This cannot be undone.`, `Deleted folder ${path} (${targets.length} session${targets.length === 1 ? "" : "s"}).`);
+    if (deleted) forgetFolder();
+  }, [deleteSessionsBatch, savedSessions, updatePinnedGroups, webBookmarks]);
 
   const clearSavedSessions = useCallback(() => deleteSessionsBatch(savedSessions, `Delete all ${savedSessions.length} saved sessions? Export them first if you may need them again. This cannot be undone.`, "Cleared all saved sessions."), [deleteSessionsBatch, savedSessions]);
 
@@ -3918,10 +3963,13 @@ function App() {
     }
   }, [connectRemoteDesktop, connectSerial, askCredentials, connectSsh, connectTelnet, openSavedLocalSession, recordAudit, refreshSavedSessions, reviewSavedHostKeys, savedSessions, touchSavedSession]);
 
-  const reopenSpec = useCallback((spec: ReopenSpec) => {
-    if (spec.kind === "ssh") void connectSsh(spec.request, false, spec.label, spec.origin);
-    else startNewTerminal(spec.target, spec.label, spec.savedId);
-  }, [connectSsh, startNewTerminal]);
+  const reopenSpec = useCallback((spec: ReopenSpec, pinned = false) => {
+    if (spec.kind === "ssh") void connectSsh(spec.request, false, spec.label, pinned ? { ...spec.origin, pinned } : spec.origin);
+    else {
+      const id = startNewTerminal(spec.target, spec.label, spec.savedId);
+      if (pinned) pinTab(id);
+    }
+  }, [connectSsh, pinTab, startNewTerminal]);
 
   const openSharedShell = useCallback((workspaceId: string) => {
     const terminal = terminalTabsRef.current.find((item) => item.id === workspaceId);
@@ -3966,8 +4014,14 @@ function App() {
       setConnectionError("This tab cannot be reconnected automatically; reopen its saved session instead.");
       return;
     }
+    // A pinned tab cannot be closed; the pin moves to the tab that replaces it.
+    const pinned = pinnedTabsRef.current.includes(workspaceId);
+    if (pinned) {
+      pinnedTabsRef.current = pinnedTabsRef.current.filter((id) => id !== workspaceId);
+      setPinnedTabs(pinnedTabsRef.current);
+    }
     closeTerminal(workspaceId);
-    reopenSpec(spec);
+    reopenSpec(spec, pinned);
   }, [closeTerminal, reopenSpec, terminalTabs]);
 
   const openSessionGroup = useCallback(async (path: string, onlyIds?: string[]) => {
@@ -4546,7 +4600,7 @@ function App() {
   const openRemoteExternal = useCallback(async (entry: RemoteEntry, chooser: boolean) => {
     const sessionId = remoteSessionIdRef.current;
     if (!IS_TAURI || !sessionId || !entry.isRegular) return;
-    if (runsCodeWhenOpened(entry.name) && !await confirmAction(`“${entry.name}” runs code on this computer when opened with its default program. Open it only if you trust this server.`, "Run this file?", "Open")) return;
+    if (!isSafeToOpen(entry.name) && !await confirmAction(`“${entry.name}” may run code on this computer when opened with its default program. Open it only if you trust this server.`, "Open this file?", "Open")) return;
     setSessionNotice(`Downloading ${entry.name} to open it…`);
     const listener: { stop: UnlistenFn | null } = { stop: null };
     try {
@@ -5435,11 +5489,11 @@ function App() {
   const deferredSearch = useDeferredValue(search);
   const filteredSessions = useMemo(() => sessionRows.filter((session) => {
     const matchesSearch = `${session.name} ${session.detail} ${session.type} ${session.tags.join(" ")}`.toLowerCase().includes(deferredSearch.toLowerCase());
-    return matchesSearch && (!favoritesOnly || session.favorite) && (!recentOnly || session.lastUsedAt != null);
-  }).sort((first, second) => recentOnly ? (second.lastUsedAt ?? 0) - (first.lastUsedAt ?? 0) : first.name.localeCompare(second.name, undefined, { numeric: true, sensitivity: "base" })), [deferredSearch, favoritesOnly, recentOnly, sessionRows]);
+    return matchesSearch && (!favoritesOnly || session.favorite || (session.type !== "LOCAL" && inAnyFolder(session.folder, pinnedGroups))) && (!recentOnly || session.lastUsedAt != null);
+  }).sort((first, second) => recentOnly ? (second.lastUsedAt ?? 0) - (first.lastUsedAt ?? 0) : first.name.localeCompare(second.name, undefined, { numeric: true, sensitivity: "base" })), [deferredSearch, favoritesOnly, pinnedGroups, recentOnly, sessionRows]);
   const localSessionCount = filteredSessions.filter((session) => session.type === "LOCAL").length;
-  const webQuery = search.trim().toLowerCase();
-  const visibleWebBookmarks = useMemo(() => IS_TAURI && !favoritesOnly && !recentOnly ? webBookmarks.filter((item) => !webQuery || `${item.name} ${item.url}`.toLowerCase().includes(webQuery)) : [], [favoritesOnly, recentOnly, webBookmarks, webQuery]);
+  const webQuery = deferredSearch.trim().toLowerCase();
+  const visibleWebBookmarks = useMemo(() => IS_TAURI && !recentOnly ? webBookmarks.filter((item) => (!favoritesOnly || inAnyFolder(item.folder, pinnedGroups)) && (!webQuery || `${item.name} ${item.url}`.toLowerCase().includes(webQuery))) : [], [favoritesOnly, pinnedGroups, recentOnly, webBookmarks, webQuery]);
   const remoteSessionCount = filteredSessions.filter((session) => session.type !== "LOCAL").length + visibleWebBookmarks.length;
   // The session tree can hold thousands of imported rows: rebuild it only when its data changes, not on every app render.
   const duplicateFromList = useCallback(async (session: SavedSession) => {
@@ -5485,7 +5539,7 @@ function App() {
               }
               const nodes = folderTree([...remoteRows.map((session) => normalizeFolder(session.folder, "Unfiled")), ...webByFolder.keys()]);
               const sshIdsByFolder = sshSessionIdsByFolder(remoteRows);
-              const folded = search ? new Set<string>() : collapsedFolders;
+              const folded = deferredSearch ? new Set<string>() : collapsedFolders;
               const hidden = (path: string) => [...folded].some((collapsed) => path !== collapsed && inFolder(path, collapsed));
               const items: VirtualItem[] = [];
               for (const node of nodes) {
@@ -5502,7 +5556,7 @@ function App() {
                   <button type="button" className="folder-open-all folder-edit-btn" aria-label={`Edit folder ${node.path}`} title="Edit folder: name, color, icon" onClick={() => setEditingFolder(node.path)}><Pencil size={11} /></button>
                   {sshCount > 0 && <button type="button" className="folder-open-all" aria-label={`Open all ${sshCount} SSH sessions in ${node.path}`} title={`Open all ${sshCount} SSH session${sshCount === 1 ? "" : "s"} (${GROUP_OPEN_CONCURRENCY} at a time)`} disabled={groupRunning} onClick={() => void sessionActionsRef.current.openSessionGroup(node.path, ids)}><Play size={11} /></button>}
                   {sshCount > 1 && <button type="button" className="folder-open-all" aria-label={`Choose sessions to open in ${node.path}`} title="Choose sessions to open" disabled={groupRunning} onClick={() => setGroupPickScope({ path: node.path, ids })}><ListChecks size={11} /></button>}
-                  <button type="button" className={`folder-open-all folder-pin ${pinnedGroups.includes(node.path) ? "selected" : ""}`} aria-pressed={pinnedGroups.includes(node.path)} aria-label={`${pinnedGroups.includes(node.path) ? "Unpin" : "Pin"} group ${node.path}`} title={pinnedGroups.includes(node.path) ? "Unpin group" : "Pin group to the top"} onClick={() => togglePinnedGroup(node.path)}><Star size={11} fill={pinnedGroups.includes(node.path) ? "currentColor" : "none"} /></button>
+                  <button type="button" className={`folder-open-all folder-pin ${pinnedGroups.includes(node.path) ? "selected" : ""}`} aria-pressed={pinnedGroups.includes(node.path)} aria-label={`${pinnedGroups.includes(node.path) ? "Remove" : "Add"} ${node.path} ${pinnedGroups.includes(node.path) ? "from" : "to"} favorites`} title={pinnedGroups.includes(node.path) ? "Remove from favorites" : "Add to favorites"} onClick={() => togglePinnedGroup(node.path)}><Star size={11} fill={pinnedGroups.includes(node.path) ? "currentColor" : "none"} /></button>
                   <span>{node.total}</span>
                 </div>) });
                 for (const web of collapsed ? [] : webByFolder.get(node.path) ?? []) items.push({ key: `web:${web.id}`, height: SESSION_ITEM_HEIGHT, depth: node.depth + 1, node: (
@@ -5528,13 +5582,14 @@ function App() {
                     if (saved) void sessionActionsRef.current.deleteSavedSession(saved);
                   } : undefined} onToggleFavorite={() => void sessionActionsRef.current.toggleFavorite(session)} />) });
               }
-              const pinned = pinnedGroups.filter((path) => nodes.some((node) => node.path === path));
+              // Favorites already lists these folders in the tree itself.
+              const pinned = favoritesOnly ? [] : pinnedGroups.filter((path) => nodes.some((node) => node.path === path));
               return <>
                 {pinned.length > 0 && <div className="pinned-groups" aria-label="Pinned groups">{pinned.map((path) => {
                   const ids = sshIdsByFolder.get(path) ?? [];
                   const count = ids.length;
-                  return <div key={path} className="pinned-group" style={{ "--folder-hue": groupHue(path) } as CSSProperties}>
-                    <Star size={11} fill="currentColor" aria-hidden="true" /><span className="pinned-group-name" title={path}>{path}</span>
+                  return <div key={path} className="pinned-group" onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setTreeMenu({ kind: "folder", path, x: event.clientX, y: event.clientY }); }} style={{ "--folder-hue": groupHue(path) } as CSSProperties}>
+                    <button type="button" className="folder-open-all pinned-group-star" aria-label={`Remove ${path} from favorites`} title="Remove from favorites" onClick={() => togglePinnedGroup(path)}><Star size={12} fill="currentColor" /></button><span className="pinned-group-name" title={path}>{path}</span>
                     {count > 0 && <button type="button" className="folder-open-all" aria-label={`Open all ${count} SSH sessions in pinned group ${path}`} title={`Open all ${count} (${GROUP_OPEN_CONCURRENCY} at a time)`} disabled={groupRunning} onClick={() => void sessionActionsRef.current.openSessionGroup(path, ids)}><Play size={11} /></button>}
                     {count > 1 && <button type="button" className="folder-open-all" aria-label={`Choose sessions to open in pinned group ${path}`} title="Choose sessions to open" disabled={groupRunning} onClick={() => setGroupPickScope({ path, ids })}><ListChecks size={11} /></button>}
                     <span className="pinned-group-count">{count}</span>
@@ -5543,7 +5598,7 @@ function App() {
                 <VirtualRows items={items} />
               </>;
             })()}
-  </>, [editSavedSession, activeSavedId, collapsedFolders, filteredSessions, folderStyles, groupRunning, localSessionCount, pinnedGroups, remoteSessionCount, search, sessionAccents, togglePinnedGroup, openWebTab, saveWebBookmarks, visibleWebBookmarks, webBookmarks]);
+  </>, [editSavedSession, activeSavedId, collapsedFolders, favoritesOnly, filteredSessions, folderStyles, groupRunning, localSessionCount, pinnedGroups, remoteSessionCount, deferredSearch, sessionAccents, togglePinnedGroup, openWebTab, saveWebBookmarks, visibleWebBookmarks, webBookmarks]);
   const activeTransferCount = transfers.filter((transfer) => !["completed", "cancelled", "failed"].includes(transfer.state)).length;
   const activeTunnelCount = tunnels.filter((tunnel) => !["stopped", "failed"].includes(tunnel.state)).length;
   const isDesktopTab = remoteProtocol === "rdp" || remoteProtocol === "vnc";
@@ -5576,7 +5631,7 @@ function App() {
     const isDesktop = (terminal.remoteProtocol === "rdp" || terminal.remoteProtocol === "vnc") && terminal.remoteDesktopRequest;
     const detached = detachedTabs.includes(terminal.id);
     if (terminal.webUrl) return <WebTabPane key={`${terminal.id}:${terminal.webUrl}`} tabId={terminal.id} url={terminal.webUrl} onError={setConnectionError} />;
-    const view = isDesktop ? <RemoteDesktopViewport workspaceId={terminal.id} instanceKey={terminal.instanceKey} request={terminal.remoteDesktopRequest!} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} /> : <TerminalViewport label={terminal.label} theme={terminalTheme} fontFamily={terminalFont} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} fontSize={settings.appearance.fontSize} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickPaste={terminalAppearance.rightClickPaste} highlight={terminalAppearance.highlight} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onBell={handleTerminalBell} />;
+    const view = isDesktop ? <RemoteDesktopViewport workspaceId={terminal.id} instanceKey={terminal.instanceKey} request={terminal.remoteDesktopRequest!} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} /> : <TerminalViewport detached={detached} label={terminal.label} theme={terminalTheme} fontFamily={terminalFont} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} fontSize={settings.appearance.fontSize} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickPaste={terminalAppearance.rightClickPaste} highlight={terminalAppearance.highlight} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onBell={handleTerminalBell} />;
     return <>{view}{detached && <div className="detached-overlay"><span>This tab is open in its own window.</span><button type="button" onClick={() => reattachTab(terminal.id)}><ArrowLeftToLine size={16} /> Reattach this tab</button></div>}</>;
   }, [detachedTabs, reattachTab, terminalTheme, terminalFont, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalBell, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, settings.appearance.fontSize, settings.general.confirmMultilinePaste, settings.terminal.copyOnSelect, settings.terminal.cursorBlink, settings.terminal.scrollbackLines, terminalAppearance.highlight, terminalAppearance.rightClickPaste]);
 
@@ -5680,7 +5735,7 @@ function App() {
           </div>
 
           <div className="session-list" onContextMenu={(event) => { event.preventDefault(); setTreeMenu({ kind: "root", x: event.clientX, y: event.clientY }); }}>
-            <div className="list-heading"><span>{recentOnly ? "Recent sessions" : favoritesOnly ? "Favorite sessions" : "Sessions"}</span><MenuButton buttonRef={batchEditorButtonRef} className="session-menu-button" label="Import and manage sessions" items={[
+            <div className="list-heading"><span>{recentOnly ? "Recent sessions" : favoritesOnly ? "Favorites" : "Sessions"}</span><MenuButton buttonRef={batchEditorButtonRef} className="session-menu-button" label="Import and manage sessions" items={[
               { label: "Import from MobaXterm…", disabled: !!sessionListError, onSelect: () => setMobaXtermImportOpen(true) },
               { label: "Import OpenSSH config…", disabled: !!sessionListError, onSelect: importOpenSshConfig },
               { label: "Import MobaRust export from file…", disabled: !!sessionListError, onSelect: () => void importSessions("file") },
@@ -5694,7 +5749,7 @@ function App() {
                 {sessionListError.canRestore && <button type="button" className="outline-button" onClick={restoreSessions}>Restore export</button>}</div>
             </div>}
             {sessionTree}
-            {!sessionListError && filteredSessions.length === 0 && (search || favoritesOnly || recentOnly) && <div className="empty-search">No matching sessions
+            {!sessionListError && filteredSessions.length === 0 && visibleWebBookmarks.length === 0 && (search || favoritesOnly || recentOnly) && <div className="empty-search">No matching sessions
               {search.trim() && !favoritesOnly && !recentOnly && <button type="button" className="outline-button" onClick={() => { setQuickConnectHost(search.trim()); setQuickConnectOpen(true); }}><Plus size={13} /> Create session for “{search.trim()}”</button>}
             </div>}
             {IS_TAURI && sessionsLoadedRef.current && !sessionListError && savedSessions.every((session) => session.protocol === "LOCAL" && !kubeDetails(session) && !wslDetails(session)) && !search && !favoritesOnly && !recentOnly && <div className="first-run">
@@ -5781,7 +5836,7 @@ function App() {
                     { label: "Terminal settings…", onSelect: openSettings },
                   ]}><MoreHorizontal size={16} /></MenuButton></div>
                   </div>
-                  {terminalSearchOpen && <div className="terminal-search-bar" role="search"><Search size={14} /><input autoFocus value={terminalSearchQuery} onChange={(event) => updateTerminalSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); closeTerminalSearch(); } if (event.key === "Enter") { event.preventDefault(); findTerminalMatch(event.shiftKey ? "previous" : "next"); } }} placeholder="Find in terminal" aria-label="Find in terminal" /><span>{terminalSearchResult.resultCount > 0 ? `${terminalSearchResult.resultIndex + 1}/${terminalSearchResult.resultCount}` : terminalSearchQuery ? "No match" : "Search"}</span><label><input type="checkbox" checked={terminalSearchCaseSensitive} onChange={(event) => setTerminalSearchCaseSensitive(event.target.checked)} /> Aa</label><button type="button" aria-label="Previous terminal match" title="Previous match" onClick={() => findTerminalMatch("previous")} disabled={!terminalSearchQuery}><ArrowUpFromLine size={13} /></button><button type="button" aria-label="Next terminal match" title="Next match" onClick={() => findTerminalMatch("next")} disabled={!terminalSearchQuery}><ArrowDownToLine size={13} /></button><button type="button" aria-label="Close terminal search" title="Close search" onClick={closeTerminalSearch}><X size={14} /></button></div>}
+                  {terminalSearchOpen && <div className="terminal-search-bar" role="search"><Search size={14} /><input autoFocus value={terminalSearchQuery} onChange={(event) => setTerminalSearchQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); closeTerminalSearch(); } if (event.key === "Enter") { event.preventDefault(); findTerminalMatch(event.shiftKey ? "previous" : "next"); } }} placeholder="Find in terminal" aria-label="Find in terminal" /><span>{terminalSearchResult.resultCount > 0 ? `${terminalSearchResult.resultIndex + 1}/${terminalSearchResult.resultCount}` : terminalSearchQuery ? "No match" : "Search"}</span><label><input type="checkbox" checked={terminalSearchCaseSensitive} onChange={(event) => setTerminalSearchCaseSensitive(event.target.checked)} /> Aa</label><button type="button" aria-label="Previous terminal match" title="Previous match" onClick={() => findTerminalMatch("previous")} disabled={!terminalSearchQuery}><ArrowUpFromLine size={13} /></button><button type="button" aria-label="Next terminal match" title="Next match" onClick={() => findTerminalMatch("next")} disabled={!terminalSearchQuery}><ArrowDownToLine size={13} /></button><button type="button" aria-label="Close terminal search" title="Close search" onClick={closeTerminalSearch}><X size={14} /></button></div>}
                   {macroRecording && <div className="macro-recording-banner" role="alert"><Radio size={15} /><div><strong>RECORDING INPUT · {macroRecording.terminalLabel}</strong><span>Only terminal input is captured locally. Do not type passwords, tokens, or private keys.</span></div><button type="button" className="danger-button" onClick={stopMacroRecording}><Square size={13} /> Stop recording</button></div>}
                   {activeBroadcastTargets && <div className="broadcast-banner" role="alert">
                     <ShieldAlert size={15} />
@@ -5919,6 +5974,7 @@ function App() {
             return <>
               {item("New session here", () => setQuickConnectOpen(true))}
               {item("Edit folder", () => setEditingFolder(path))}
+              {item(pinnedGroups.includes(path) ? "Remove from favorites" : "Add to favorites", () => togglePinnedGroup(path))}
               {item("Delete folder", () => void deleteFolder(path), true)}
             </>;
           }
@@ -6424,6 +6480,39 @@ function FileTypeIcon({ name }: { name: string }) {
   return <span className="file-badge" style={{ background: badge.color }} aria-hidden="true">{badge.label}</span>;
 }
 
+const FILE_NAME_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
+type RemoteFileRowActions = {
+  openMenu: (menu: { entry: RemoteEntry; x: number; y: number }) => void;
+  openEntry: (entry: RemoteEntry) => void;
+  download: (entry: RemoteEntry) => void;
+  onNavigate: (path: string) => void;
+  onRename: (entry: RemoteEntry) => void;
+  onDelete: (entry: RemoteEntry) => void;
+  onSetPermissions: (entry: RemoteEntry) => void;
+  onCopyPath: (entry: RemoteEntry) => void;
+  onEdit: (entry: RemoteEntry, encoding: RemoteTextDocument["encoding"]) => void;
+};
+
+/** Transfer progress and monitoring redraw the panel often; a long list only changes with its files. */
+const RemoteFileRows = memo(function RemoteFileRows({ entries, docked, openEncoding, actionsRef }: { entries: RemoteEntry[]; docked: boolean; openEncoding: RemoteTextDocument["encoding"]; actionsRef: { readonly current: RemoteFileRowActions } }) {
+  return <>
+      {entries.map((entry) => <div className={`remote-file-row ${entry.isDirectory ? "directory" : ""}`} key={entry.path} onContextMenu={(event) => { event.preventDefault(); actionsRef.current.openMenu({ entry, x: event.clientX, y: event.clientY }); }}>
+        <button className="remote-file-main" onClick={() => entry.isDirectory ? actionsRef.current.onNavigate(entry.path) : undefined} onDoubleClick={() => !entry.isDirectory && actionsRef.current.openEntry(entry)} aria-label={entry.isDirectory ? `Open ${entry.name}` : entry.name} title={entry.isRegular ? `${entry.name} · double-click to ${opensAsText(entry.name) ? "edit" : "open with the default program"}` : entry.name}>
+          <span className="remote-file-icon">{entry.isDirectory ? <Folder size={15} /> : <FileTypeIcon name={entry.name} />}</span><span>{entry.name}</span><small>{docked ? (entry.isRegular && entry.size != null ? formatBytes(entry.size) : "") : remoteEntryDetails(entry)}</small>
+        </button>
+        <button className="remote-file-action" onClick={() => actionsRef.current.download(entry)} title={`${entry.isDirectory ? "Download directory" : "Download"} ${entry.name}`} aria-label={`${entry.isDirectory ? "Download directory" : "Download"} ${entry.name}`}><Download size={14} /></button>
+        {entry.isRegular && <button className="remote-file-action" onClick={() => actionsRef.current.onEdit(entry, openEncoding)} title={`Edit ${entry.name} as ${openEncoding}`} aria-label={`Edit ${entry.name}`}><SquarePen size={14} /></button>}
+        {!docked && <>
+        <button className="remote-file-action" onClick={() => actionsRef.current.onCopyPath(entry)} title={`Copy path for ${entry.name}`} aria-label={`Copy path for ${entry.name}`}><Copy size={14} /></button>
+        <button className="remote-file-action" onClick={() => actionsRef.current.onSetPermissions(entry)} title={`Change permissions for ${entry.name}`} aria-label={`Change permissions for ${entry.name}`}><Settings2 size={14} /></button>
+        <button className="remote-file-action" onClick={() => actionsRef.current.onRename(entry)} title={`Rename ${entry.name}`} aria-label={`Rename ${entry.name}`}><TextCursorInput size={14} /></button>
+        <button className="remote-file-action danger" onClick={() => actionsRef.current.onDelete(entry)} title={`Delete ${entry.name}`} aria-label={`Delete ${entry.name}`}><Trash2 size={14} /></button>
+        </>}
+      </div>)}
+  </>;
+});
+
 function RemoteFilesView({ docked, entries, path, status, error, localDropActive, transfers, onSwitchView, onNavigate, onDownload, onUpload, onCreateDirectory, onRename, onDelete, onSetPermissions, onCopyPath, onEdit, onOpenExternal, onCancelTransfer, onRetryTransfer }: {
   docked: boolean;
   entries: RemoteEntry[];
@@ -6463,6 +6552,12 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
     if (entry.isDirectory) onNavigate(entry.path);
     else if (entry.isRegular) { if (opensAsText(entry.name)) onEdit(entry, openEncoding); else onOpenExternal(entry, false); }
   };
+  const rowActions: RemoteFileRowActions = {
+    openMenu: setFileMenu, openEntry, onNavigate, onRename, onDelete, onSetPermissions, onCopyPath, onEdit,
+    download: (entry) => onDownload(entry, entry.isDirectory ? "sftp" : transferProtocol),
+  };
+  const rowActionsRef = useRef(rowActions);
+  useLayoutEffect(() => { rowActionsRef.current = rowActions; });
   const parentPath = remoteParentPath(path);
   const visibleEntries = useMemo(() => entries
     .filter((entry) => showHidden || !entry.name.startsWith("."))
@@ -6475,7 +6570,7 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
         return second.size > first.size ? 1 : -1;
       }
       if (sort === "modified" && first.modifiedUnixSeconds !== second.modifiedUnixSeconds) return (second.modifiedUnixSeconds ?? 0) > (first.modifiedUnixSeconds ?? 0) ? 1 : -1;
-      return first.name.localeCompare(second.name, undefined, { sensitivity: "base", numeric: true });
+      return FILE_NAME_ORDER.compare(first.name, second.name);
     }), [entries, showHidden, sort]);
   return <section className={`remote-files${docked ? " remote-files-docked" : ""}`} aria-label="Remote files">
       <div className="remote-files-toolbar">
@@ -6499,19 +6594,7 @@ function RemoteFilesView({ docked, entries, path, status, error, localDropActive
     {error && <div className="remote-files-error" role="alert"><CircleX size={14} /><span>{error}</span></div>}
     <div className="remote-files-list">
       <div className="remote-file-row parent"><button className="remote-file-main" aria-label="Parent directory" title="Parent directory" onClick={() => onNavigate(parentPath)} disabled={status !== "ready"}><span className="remote-file-icon"><Folder size={15} /></span><span>..</span><small>parent directory</small></button></div>
-      {visibleEntries.map((entry) => <div className={`remote-file-row ${entry.isDirectory ? "directory" : ""}`} key={entry.path} onContextMenu={(event) => { event.preventDefault(); setFileMenu({ entry, x: event.clientX, y: event.clientY }); }}>
-        <button className="remote-file-main" onClick={() => entry.isDirectory ? onNavigate(entry.path) : undefined} onDoubleClick={() => !entry.isDirectory && openEntry(entry)} aria-label={entry.isDirectory ? `Open ${entry.name}` : entry.name} title={entry.isRegular ? `${entry.name} · double-click to ${opensAsText(entry.name) ? "edit" : "open with the default program"}` : entry.name}>
-          <span className="remote-file-icon">{entry.isDirectory ? <Folder size={15} /> : <FileTypeIcon name={entry.name} />}</span><span>{entry.name}</span><small>{docked ? (entry.isRegular && entry.size != null ? formatBytes(entry.size) : "") : remoteEntryDetails(entry)}</small>
-        </button>
-        <button className="remote-file-action" onClick={() => onDownload(entry, entry.isDirectory ? "sftp" : transferProtocol)} title={`${entry.isDirectory ? "Download directory" : "Download"} ${entry.name}`} aria-label={`${entry.isDirectory ? "Download directory" : "Download"} ${entry.name}`}><Download size={14} /></button>
-        {entry.isRegular && <button className="remote-file-action" onClick={() => onEdit(entry, openEncoding)} title={`Edit ${entry.name} as ${openEncoding}`} aria-label={`Edit ${entry.name}`}><SquarePen size={14} /></button>}
-        {!docked && <>
-        <button className="remote-file-action" onClick={() => onCopyPath(entry)} title={`Copy path for ${entry.name}`} aria-label={`Copy path for ${entry.name}`}><Copy size={14} /></button>
-        <button className="remote-file-action" onClick={() => onSetPermissions(entry)} title={`Change permissions for ${entry.name}`} aria-label={`Change permissions for ${entry.name}`}><Settings2 size={14} /></button>
-        <button className="remote-file-action" onClick={() => onRename(entry)} title={`Rename ${entry.name}`} aria-label={`Rename ${entry.name}`}><TextCursorInput size={14} /></button>
-        <button className="remote-file-action danger" onClick={() => onDelete(entry)} title={`Delete ${entry.name}`} aria-label={`Delete ${entry.name}`}><Trash2 size={14} /></button>
-        </>}
-      </div>)}
+      <RemoteFileRows entries={visibleEntries} docked={docked} openEncoding={openEncoding} actionsRef={rowActionsRef} />
       {status === "ready" && entries.length === 0 && <div className="remote-files-empty">This directory is empty.</div>}
     </div>
     {fileMenu && <div className="tab-context-menu" role="menu" ref={(menu) => { if (menu) { menu.style.left = `${Math.max(8, Math.min(fileMenu.x, window.innerWidth - menu.offsetWidth - 8))}px`; menu.style.top = `${Math.max(8, Math.min(fileMenu.y, window.innerHeight - menu.offsetHeight - 8))}px`; } }} onClick={(event) => event.stopPropagation()}>

@@ -400,6 +400,31 @@ impl RawSftpSession {
         Ok(data)
     }
 
+    /// Sends a read packet without awaiting its data. The caller checks the
+    /// reply against the requested length and bounds the wait.
+    pub(crate) fn read_nowait(
+        &self,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> SftpResult<PendingRequest> {
+        if self.limits.read_len.is_some_and(|r| len as u64 > r) {
+            return Err(Error::Limited("read limit reached".to_owned()));
+        }
+
+        let id = self.use_next_id();
+        self.send(
+            Some(id),
+            Read {
+                id,
+                handle,
+                offset,
+                len,
+            }
+            .into(),
+        )
+    }
+
     pub async fn write<H: Into<String>>(
         &self,
         handle: H,

@@ -90,7 +90,8 @@ export async function settleTerminalWrites(writes: Promise<unknown>[]): Promise<
 /** Match xterm paste framing for each broadcast target's negotiated mode. */
 export function prepareTerminalPaste(data: string, bracketed: boolean): string {
   const text = data.replace(/\r?\n/g, "\r");
-  return bracketed ? `\x1b[200~${text}\x1b[201~` : text;
+  // Text that carries its own end marker could otherwise run as typed input.
+  return bracketed ? `\x1b[200~${text.replaceAll("\x1b", "\u241b")}\x1b[201~` : text;
 }
 
 /** Snapshot exact destinations before approval; no rerouting after the wait. */

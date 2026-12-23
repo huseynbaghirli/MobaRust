@@ -37,7 +37,7 @@ use mobarust_remote_desktop::{
 };
 use clipboard::TextClipboard;
 use ironrdp_displaycontrol::client::DisplayControlClient;
-use resize::{FrameHold, ResizeGate};
+use resize::{FrameHold, FramePace, ResizeGate};
 use smallvec::SmallVec;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -391,6 +391,7 @@ async fn run_rdp_attempt<W: AsyncWrite + Unpin>(
     // The size of the picture on screen, which pointer positions refer to.
     let mut surface = *current_display;
     let mut frame_hold = FrameHold::new(Instant::now());
+    let mut frame_pace = FramePace::default();
     let config = match build_config(
         arguments,
         *current_display,
@@ -508,10 +509,9 @@ async fn run_rdp_attempt<W: AsyncWrite + Unpin>(
                         let frame = (buffer, width, height);
                         if let Some(frame) = frame_hold.push(frame, size, Instant::now()) {
                             surface = DisplaySize { width: size.0, height: size.1 };
-                            if !show_frame(stdout, frame).await? {
-                                let _ = input_tx.send(RdpInputEvent::Close);
-                                stop_client(&input_tx, &mut client_task).await;
-                                write_state(stdout, HelperState::Failed).await?;
+                            if let Some(frame) = frame_pace.push(frame, Instant::now())
+                                && !show_frame_or_stop(stdout, frame, &input_tx, &mut client_task).await?
+                            {
                                 return Ok(RdpAttemptOutcome::Fatal);
                             }
                         }
@@ -585,12 +585,18 @@ async fn run_rdp_attempt<W: AsyncWrite + Unpin>(
             _ = tokio::time::sleep_until(frame_hold.due().unwrap_or_else(Instant::now).into()), if frame_hold.due().is_some() => {
                 if let Some(frame) = frame_hold.release() {
                     surface = DisplaySize { width: frame.1.get(), height: frame.2.get() };
-                    if !show_frame(stdout, frame).await? {
-                        let _ = input_tx.send(RdpInputEvent::Close);
-                        stop_client(&input_tx, &mut client_task).await;
-                        write_state(stdout, HelperState::Failed).await?;
+                    if let Some(frame) = frame_pace.push(frame, Instant::now())
+                        && !show_frame_or_stop(stdout, frame, &input_tx, &mut client_task).await?
+                    {
                         return Ok(RdpAttemptOutcome::Fatal);
                     }
+                }
+            }
+            _ = tokio::time::sleep_until(frame_pace.due().unwrap_or_else(Instant::now).into()), if frame_pace.due().is_some() => {
+                if let Some(frame) = frame_pace.release(Instant::now())
+                    && !show_frame_or_stop(stdout, frame, &input_tx, &mut client_task).await?
+                {
+                    return Ok(RdpAttemptOutcome::Fatal);
                 }
             }
             Some(()) = resize_ready_rx.recv() => {
@@ -765,6 +771,21 @@ fn bounded_rdp_point(x: u16, y: u16, display: DisplaySize) -> (u16, u16) {
 }
 
 /// Sends a picture to the application. Returns false when it is too large.
+async fn show_frame_or_stop<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
+    frame: (Vec<u32>, NonZeroU16, NonZeroU16),
+    input_tx: &mpsc::UnboundedSender<RdpInputEvent>,
+    client_task: &mut tokio::task::JoinHandle<()>,
+) -> Result<bool, Box<dyn Error>> {
+    if show_frame(stdout, frame).await? {
+        return Ok(true);
+    }
+    let _ = input_tx.send(RdpInputEvent::Close);
+    stop_client(input_tx, client_task).await;
+    write_state(stdout, HelperState::Failed).await?;
+    Ok(false)
+}
+
 async fn show_frame<W: AsyncWrite + Unpin>(
     stdout: &mut W,
     (buffer, width, height): (Vec<u32>, NonZeroU16, NonZeroU16),

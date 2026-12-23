@@ -26,12 +26,17 @@ except the six files below and line-ending normalization.
   are discarded without retaining tombstones or closing unrelated requests.
   Pre-VERSION responses and unsolicited/duplicate VERSION remain errors.
   Request timeouts and server limits remain distinct; public APIs are unchanged.
+  A crate-private `read_nowait` sends one READ and returns its reply slot.
 - `src/de.rs`: reject a sequence count greater than the remaining packet bytes
   before exposing the count to a reserving visitor. Strings and byte buffers
   already check their length against the available bytes.
 - `src/client/fs/file.rs`: retain a cancelled read's unconsumed reply in one
   bounded standard-library cursor, advance the file position only by delivered
   bytes, and discard old read state after seek, accepted write or handle closure.
+  `File::set_read_ahead` is one added public method: it keeps several READs in
+  flight for a sequential reader. It is off by default, delivers bytes in offset
+  order, returns to the first missing byte after a short reply, and adapts the
+  number of requests to how long replies wait. MobaRust uses it for downloads.
   Empty reads/writes do not issue requests; closed handles refuse reads. Clamp
   requested DATA to both the negotiated read limit and the packet payload budget;
   refuse a configuration with no room for file data instead of reporting EOF.
@@ -77,6 +82,7 @@ normal/excess DATA lengths. They never allocate a multi-gigabyte packet.
 File checks cover cancellation followed by smaller buffers, exact byte order
 and offsets, empty I/O, pending/buffered seek and write, acknowledged handle
 closure, negotiated read/write limit combinations and deliberately tiny budgets.
+Read-ahead checks answer out of order, shorten a reply and fail a later request.
 Upload checks reconstruct a multi-chunk byte sequence, assert exact offsets and
 encoded packet sizes, and refuse writes after acknowledged closure.
 Offset checks use tiny packets at the unsigned boundary, including signed-minimum

@@ -524,6 +524,89 @@ async fn cancelled_file_read_resumes_in_smaller_buffers_without_losing_bytes() {
 }
 
 #[tokio::test]
+async fn read_ahead_keeps_byte_order_and_survives_reordered_and_short_replies() {
+    let (session, mut file, mut peer) = memory_file(None).await;
+    file.set_read_ahead(4);
+    let server = async {
+        let first = request(&mut peer).await;
+        read_request(&first, 0, 4);
+        // The second read arrives although the first is unanswered.
+        let second = request(&mut peer).await;
+        read_request(&second, 4, 4);
+        data_reply(&mut peer, &second, b"efgh").await;
+        data_reply(&mut peer, &first, b"abcd").await;
+        let third = request(&mut peer).await;
+        read_request(&third, 8, 4);
+        let past_end = request(&mut peer).await;
+        read_request(&past_end, 12, 4);
+        data_reply(&mut peer, &third, b"ij").await;
+        status_reply(&mut peer, &past_end, 1).await;
+        // The short reply moves reading back to the first missing byte.
+        let mut requests = 0;
+        loop {
+            let next = request(&mut peer).await;
+            if next[0] == 4 {
+                status_reply(&mut peer, &next, 0).await;
+                break;
+            }
+            // Reads past the end were already on their way; they are dropped.
+            let offset = &next[next.len() - 12..next.len() - 4];
+            requests += usize::from(offset == 10_u64.to_be_bytes());
+            status_reply(&mut peer, &next, 1).await;
+        }
+        assert_eq!(requests, 1);
+    };
+    let client = async {
+        let mut received = Vec::new();
+        let mut buffer = [0; 4];
+        loop {
+            let read = file.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..read]);
+        }
+        assert_eq!(received, b"abcdefghij");
+        assert_eq!(file_position(&mut file).await, 10);
+        file.close().await.unwrap();
+    };
+    tokio::time::timeout(DEADLINE, async { tokio::join!(client, server) })
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_ahead_reports_a_server_error_after_the_bytes_before_it() {
+    let (session, mut file, mut peer) = memory_file(None).await;
+    file.set_read_ahead(2);
+    let server = async {
+        let first = request(&mut peer).await;
+        let second = request(&mut peer).await;
+        status_reply(&mut peer, &second, 4).await;
+        data_reply(&mut peer, &first, b"abcd").await;
+        loop {
+            let next = request(&mut peer).await;
+            status_reply(&mut peer, &next, u32::from(next[0] != 4)).await;
+            if next[0] == 4 {
+                break;
+            }
+        }
+    };
+    let client = async {
+        let mut buffer = [0; 4];
+        assert_eq!(file.read(&mut buffer).await.unwrap(), 4);
+        assert_eq!(&buffer, b"abcd");
+        assert!(file.read(&mut buffer).await.is_err());
+        file.close().await.unwrap();
+    };
+    tokio::time::timeout(DEADLINE, async { tokio::join!(client, server) })
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn empty_file_read_does_not_start_or_consume_a_request() {
     let (session, mut file, mut peer) = memory_file(None).await;
     let client = async {

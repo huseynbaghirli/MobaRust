@@ -60,6 +60,10 @@ impl OutputBatcher {
         chunks
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub fn flush(&mut self) -> Option<OutputChunk> {
         (!self.pending.is_empty()).then(|| self.take_pending())
     }

@@ -15,6 +15,7 @@ export function WebTabPane({ tabId, url, onError }: Props) {
     if (!host) return;
     let cancelled = false;
     let frame = 0;
+    let sentBounds = "";
     const measure = () => {
       const rect = host.getBoundingClientRect();
       const visible = rect.width > 8 && rect.height > 8 && !document.querySelector(OVERLAY_SELECTOR);
@@ -29,9 +30,14 @@ export function WebTabPane({ tabId, url, onError }: Props) {
           await invoke("web_tab_open", { tabId, url, x: rect.left, y: rect.top, width: rect.width, height: rect.height });
         }
         if (cancelled) return;
+        // The page changes nearly every frame; the web page moves rarely.
+        const bounds = `${rect.left},${rect.top},${rect.width},${rect.height},${visible}`;
+        if (bounds === sentBounds) return;
+        sentBounds = bounds;
         await invoke("web_tab_bounds", { tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible });
       } catch (error) {
         openedRef.current = false;
+        sentBounds = "";
         onError(String(error));
       }
     };

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import console from "node:console";
 import { setTimeout } from "node:timers";
 import { terminalAppearanceFromPrefs } from "../src/theme.ts";
-import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inFolder, normalizeFolder, parseSessionAccents, pushClosed, resolveGroupName, runBounded, sshSessionIdsByFolder, groupHue, parsePinnedGroups, parseRestoredTabs } from "../src/workspace-layout.ts";
+import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inAnyFolder, inFolder, normalizeFolder, parseSessionAccents, pushClosed, resolveGroupName, runBounded, sshSessionIdsByFolder, groupHue, parsePinnedGroups, parseRestoredTabs } from "../src/workspace-layout.ts";
 
 assert.equal(clampSidebarWidth(50), 200);
 assert.equal(clampSidebarWidth(9999), 480);
@@ -54,6 +54,10 @@ assert.equal(normalizeFolder(" A / /B ", "x"), "A/B");
 assert.equal(normalizeFolder("", "x"), "x");
 assert.ok(inFolder("Production/Web", "Production"));
 assert.ok(!inFolder("Production2", "Production"));
+assert.ok(inAnyFolder(" Production / Web ", ["Lab", "Production"]));
+assert.ok(inAnyFolder(null, ["Unfiled"]));
+assert.ok(!inAnyFolder("Production2/Web", ["Production"]));
+assert.ok(!inAnyFolder("Production", []));
 
 const filteredIds = sshSessionIdsByFolder([
   { id: "web-visible", type: "SSH", folder: " Production / Web " },

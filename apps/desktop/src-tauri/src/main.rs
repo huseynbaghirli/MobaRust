@@ -5,6 +5,7 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod macos_quit;
 mod network;
+mod output;
 mod remote_desktop;
 mod serial;
 mod ssh;
@@ -612,6 +613,8 @@ fn edit_saved_sessions(store: &mut SessionStore, edit: EditSavedSessions) -> Res
     if ids.is_empty() || (edit.folder.is_none() && edit.username.is_none() && edit.key.is_none()) {
         return Err("Choose saved sessions and at least one change.".into());
     }
+    // Another window may have changed the sessions; start from what it saved.
+    store.retry_load();
 
     let folder = edit.folder.map(|path| {
         path.split('/')
@@ -692,6 +695,8 @@ fn session_use_saved_password(
         return Err("Choose a credential reference without control characters.".into());
     }
     let mut store = store.lock().map_err(|_| "session store lock poisoned")?;
+    // Another window may have changed the session; start from what it saved.
+    store.retry_load();
     let mut session = store
         .list()
         .iter()
@@ -823,6 +828,8 @@ fn save_new_host_pin(
     }) {
         return Err("Invalid SSH host key fingerprint.".into());
     }
+    // Another window may have changed the session; judge what it saved.
+    store.retry_load();
     let mut session = store
         .list()
         .iter()
@@ -2383,6 +2390,14 @@ fn local_open_prepare(app: tauri::AppHandle, name: String) -> Result<String, Str
     Ok(folder.join(file_name).to_string_lossy().into_owned())
 }
 
+/// The part after the last dot, as Windows reads it: ".bat" is a batch file
+/// too, and trailing dots and spaces do not count.
+fn open_extension(file: &Path) -> String {
+    let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    trimmed.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).unwrap_or_default()
+}
+
 /// Opens a file previously downloaded into the open-cache with the system's
 /// default program, or with the "Open with" chooser on Windows.
 #[tauri::command]
@@ -2392,7 +2407,7 @@ fn local_open_file(app: tauri::AppHandle, path: String, chooser: bool) -> Result
     if !file.starts_with(&root) || !file.is_file() {
         return Err("Only files downloaded for opening can be launched.".into());
     }
-    let extension = file.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    let extension = open_extension(&file);
     if BLOCKED_OPEN_EXTENSIONS.contains(&extension.as_str()) {
         return Err(format!("Files of type .{extension} are not opened automatically. Download it and run it yourself if you trust it."));
     }
@@ -3227,6 +3242,16 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_file_named_only_by_its_extension_is_still_blocked() {
+        use super::{open_extension, BLOCKED_OPEN_EXTENSIONS};
+        use std::path::Path;
+        for name in [".bat", "a.BAT", "a.exe. ", "x.tar.cmd"] {
+            assert!(BLOCKED_OPEN_EXTENSIONS.contains(&open_extension(Path::new(name)).as_str()), "{name}");
+        }
+        assert_eq!(open_extension(Path::new("Makefile")), "");
+    }
 
     #[test]
     fn only_a_first_target_key_rejection_is_offered_for_pinning() {

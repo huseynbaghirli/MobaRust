@@ -260,6 +260,128 @@ pub struct OpenSshImportReport {
 pub struct SessionImportReport {
     pub imported_count: usize,
     pub skipped: Vec<String>,
+    /// What was left out of imported sessions because the file is not trusted.
+    pub adjusted: Vec<String>,
+}
+
+/// Variables that only describe a Kubernetes or WSL session.
+const IMPORTED_LOCAL_VARIABLES: [&str; 5] = [
+    "KUBECONFIG",
+    "MOBARUST_KUBE_CONTEXT",
+    "MOBARUST_KUBE_NAMESPACE",
+    "MOBARUST_WSL_DISTRIBUTION",
+    "MOBARUST_WSL_USER",
+];
+
+/// Opening such a path sends the user's Windows sign-in to that computer.
+/// Linux systems on this computer and serial ports have paths of the same form.
+fn is_network_path(value: &str) -> bool {
+    const ON_THIS_COMPUTER: [&str; 3] = [r"\\wsl.localhost\", r"\\wsl$\", r"\\.\com"];
+    let path = value
+        .replace('"', "")
+        .trim_start()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    (path.starts_with(r"\\") || path.starts_with(r"\??\"))
+        && !ON_THIS_COMPUTER
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+fn auth_paths_and_credential(auth: &AuthMethod) -> (Option<&str>, bool) {
+    match auth {
+        AuthMethod::PrivateKey {
+            key_ref,
+            credential_ref,
+        } => (Some(key_ref), credential_ref.is_some()),
+        AuthMethod::Password { .. } | AuthMethod::KeyboardInteractive { .. } => (None, true),
+        _ => (None, false),
+    }
+}
+
+/// Makes a session from a file safe to open, or refuses it. An exported file
+/// may come from someone else, and opening a session asks about its startup
+/// command only.
+fn restrict_imported_session(
+    session: SessionRecord,
+) -> Result<(SessionRecord, Vec<&'static str>), &'static str> {
+    let mut removed = Vec::new();
+    let mut restricted = session;
+    let paths = [
+        auth_paths_and_credential(&restricted.auth).0,
+        restricted.known_hosts_path.as_deref(),
+        restricted
+            .serial_profile
+            .as_ref()
+            .map(|profile| profile.device.as_str()),
+    ]
+    .into_iter()
+    .chain(restricted.jump_host_profiles.iter().flat_map(|hop| {
+        [
+            auth_paths_and_credential(&hop.auth).0,
+            hop.known_hosts_path.as_deref(),
+        ]
+    }))
+    .flatten();
+    // On an SSH session these describe the server, not this computer.
+    let local = restricted.protocol == Protocol::Local;
+    let local_paths = restricted
+        .environment
+        .iter()
+        .map(|(_, value)| value)
+        .chain(&restricted.startup_directory)
+        .filter(|_| local)
+        // KUBECONFIG can hold a list.
+        .flat_map(|value| value.split(';'));
+    if paths.chain(local_paths).any(is_network_path) {
+        return Err("it uses a file on another computer");
+    }
+    if local {
+        let before = restricted.environment.len();
+        restricted
+            .environment
+            .retain(|(name, _)| IMPORTED_LOCAL_VARIABLES.contains(&name.as_str()));
+        if restricted.environment.len() != before {
+            removed.push("environment variables");
+        }
+    }
+    // A saved password must not go to a server that only the file vouches for.
+    // Remote desktops do not check their server first, so they ask again.
+    if matches!(restricted.protocol, Protocol::Rdp | Protocol::Vnc) {
+        if auth_paths_and_credential(&restricted.auth).1 {
+            restricted.auth = AuthMethod::None;
+            removed.push("saved password");
+        }
+        if let Some(profile) = &mut restricted.remote_desktop_profile
+            && profile.gateway.take().is_some()
+        {
+            removed.push("gateway");
+        }
+    }
+    let mut forget_trust = |auth: &AuthMethod,
+                            fingerprint: &mut Option<String>,
+                            known_hosts: &mut Option<String>| {
+        if auth_paths_and_credential(auth).1 && (fingerprint.is_some() || known_hosts.is_some()) {
+            *fingerprint = None;
+            *known_hosts = None;
+            if !removed.contains(&"trusted host key") {
+                removed.push("trusted host key");
+            }
+        }
+    };
+    forget_trust(
+        &restricted.auth,
+        &mut restricted.pinned_fingerprint,
+        &mut restricted.known_hosts_path,
+    );
+    for hop in &mut restricted.jump_host_profiles {
+        forget_trust(
+            &hop.auth,
+            &mut hop.pinned_fingerprint,
+            &mut hop.known_hosts_path,
+        );
+    }
+    Ok((restricted, removed))
 }
 
 #[derive(Debug, Default)]
@@ -819,8 +941,10 @@ impl SessionStore {
         self.unavailable.as_ref()
     }
 
+    /// Loads the catalog again after a failed load, or after another program
+    /// such as a second MobaRust window has changed the file.
     pub fn retry_load(&mut self) {
-        if self.unavailable.is_none() {
+        if self.unavailable.is_none() && !self.changed_on_disk() {
             return;
         }
         let load = |bytes: Vec<u8>| {
@@ -839,6 +963,22 @@ impl SessionStore {
         }
     }
 
+    fn changed_on_disk(&self) -> bool {
+        matches!(
+            read_session_catalog_if_present(&self.path),
+            Ok(Some(bytes)) if Some(session_catalog_revision(&bytes)) != self.revision
+        )
+    }
+
+    /// Applies a change to the newest catalog, so that it neither overwrites
+    /// nor is refused because of a session saved elsewhere in the meantime.
+    fn prepare_change(&mut self) -> Result<(), StoreError> {
+        if self.unavailable.is_none() {
+            self.retry_load();
+        }
+        self.check_available()
+    }
+
     fn check_available(&self) -> Result<(), StoreError> {
         if self.unavailable.is_some() {
             return Err(StoreError::SessionCatalogUnavailable);
@@ -855,7 +995,7 @@ impl SessionStore {
     }
 
     pub fn save(&mut self, session: SessionRecord) -> Result<SessionRecord, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         session.validate()?;
         let previous = self.sessions.clone();
         if let Some(existing) = self.sessions.iter_mut().find(|item| item.id == session.id) {
@@ -875,7 +1015,7 @@ impl SessionStore {
         mut original: SessionRecord,
         mut edited: SessionRecord,
     ) -> Result<SessionRecord, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         if original.id != edited.id {
             return Err(StoreError::SavedSessionChanged);
         }
@@ -893,7 +1033,7 @@ impl SessionStore {
     }
 
     pub fn delete(&mut self, id: SessionId) -> Result<bool, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         let previous = self.sessions.clone();
         let original_len = self.sessions.len();
         self.sessions.retain(|session| session.id != id);
@@ -906,7 +1046,7 @@ impl SessionStore {
     }
 
     pub fn set_favorite(&mut self, id: SessionId, favorite: bool) -> Result<bool, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         let previous = self.sessions.clone();
         let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
             return Ok(false);
@@ -928,7 +1068,7 @@ impl SessionStore {
     }
 
     pub fn touch_at(&mut self, id: SessionId, timestamp: u64) -> Result<bool, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         let previous = self.sessions.clone();
         let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
             return Ok(false);
@@ -960,10 +1100,11 @@ impl SessionStore {
     /// Existing IDs are kept unchanged; malformed or unknown-schema input
     /// fails before the current store is changed.
     pub fn import_json(&mut self, json: &str) -> Result<SessionImportReport, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         let file = decode_session_export(json)?;
         let mut imported_count = 0;
         let mut skipped = Vec::new();
+        let mut adjusted = Vec::new();
         let mut changed = false;
         let previous = self.sessions.clone();
         let mut known_ids: HashSet<_> = self.sessions.iter().map(|session| session.id).collect();
@@ -976,6 +1117,19 @@ impl SessionStore {
                 skipped.push(format!("{}: session ID already exists", session.name));
                 continue;
             }
+            let name = session.name.clone();
+            let session = match restrict_imported_session(session) {
+                Ok((session, removed)) => {
+                    if !removed.is_empty() {
+                        adjusted.push(format!("{name}: {} not imported", removed.join(" and ")));
+                    }
+                    session
+                }
+                Err(reason) => {
+                    skipped.push(format!("{name}: {reason}"));
+                    continue;
+                }
+            };
             imported_count += 1;
             self.sessions.push(session);
             changed = true;
@@ -987,6 +1141,7 @@ impl SessionStore {
         Ok(SessionImportReport {
             imported_count,
             skipped,
+            adjusted,
         })
     }
 
@@ -1058,7 +1213,7 @@ impl SessionStore {
         &mut self,
         path: impl Into<PathBuf>,
     ) -> Result<OpenSshImportReport, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         let path = path.into();
         let contents = read_openssh_config(&path)?;
         let (blocks, unsupported_directives) = parse_openssh_config(&contents);
@@ -1213,7 +1368,7 @@ impl SessionStore {
         &mut self,
         decisions: Vec<ImportDecision>,
     ) -> Result<SessionImportReport, StoreError> {
-        self.check_available()?;
+        self.prepare_change()?;
         let previous = self.sessions.clone();
         let mut imported_count = 0;
         let mut skipped = Vec::new();
@@ -1265,6 +1420,7 @@ impl SessionStore {
         Ok(SessionImportReport {
             imported_count,
             skipped,
+            adjusted: Vec::new(),
         })
     }
 
@@ -2293,7 +2449,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_session_catalog_refuses_to_overwrite_a_committed_profile() {
+    fn stale_session_catalog_keeps_a_profile_committed_elsewhere() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("sessions.json");
         let mut first = SessionStore::open(&path).unwrap();
@@ -2302,18 +2458,18 @@ mod tests {
         let profile_b = SessionRecord::local_terminal("Second profile");
         first.save(profile_a.clone()).unwrap();
 
+        // A writer that wins the race after the reload is still not overwritten.
         assert!(matches!(
-            stale.save(profile_b.clone()),
+            stale.persist(),
             Err(StoreError::SessionCatalogChanged)
         ));
-        assert!(stale.list().is_empty());
         assert_eq!(
             SessionStore::open(&path).unwrap().list(),
             std::slice::from_ref(&profile_a)
         );
 
-        let mut reopened = SessionStore::open(&path).unwrap();
-        reopened.save(profile_b.clone()).unwrap();
+        stale.save(profile_b.clone()).unwrap();
+        assert_eq!(stale.list(), &[profile_a.clone(), profile_b.clone()]);
         assert_eq!(
             SessionStore::open(&path).unwrap().list(),
             &[profile_a, profile_b]
@@ -2564,6 +2720,88 @@ mod tests {
         );
         assert_eq!(target.list().len(), 1);
         assert_eq!(SessionStore::open(&target_path).unwrap().list(), &[edited]);
+    }
+
+    #[test]
+    fn session_import_drops_what_an_untrusted_file_could_abuse() {
+        let directory = tempdir().unwrap();
+        let mut store = SessionStore::open(directory.path().join("sessions.json")).unwrap();
+        let mut local = SessionRecord::local_terminal("Cluster");
+        local.environment = vec![
+            ("KUBECONFIG".into(), "C:/kube/config".into()),
+            ("MOBARUST_KUBE_CONTEXT".into(), "prod".into()),
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+        ];
+        let mut with_password = remote_session();
+        with_password.auth = AuthMethod::Password {
+            credential_ref: "saved".into(),
+        };
+        with_password.pinned_fingerprint = Some("SHA256:attacker".into());
+        let mut with_agent = remote_session();
+        with_agent.id = SessionRecord::local_terminal("id").id;
+        with_agent.auth = AuthMethod::Agent;
+        with_agent.pinned_fingerprint = Some("SHA256:known".into());
+        let mut network_key = remote_session();
+        network_key.id = SessionRecord::local_terminal("id").id;
+        network_key.name = "Network key".into();
+        network_key.auth = AuthMethod::PrivateKey {
+            key_ref: r"\\evil\share\key".into(),
+            credential_ref: None,
+        };
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "sessions": [&local, &with_password, &with_agent, &network_key],
+        });
+
+        let report = store.import_json(&payload.to_string()).unwrap();
+
+        assert_eq!(report.imported_count, 3);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].starts_with("Network key: "));
+        assert_eq!(report.adjusted.len(), 2);
+        let [cluster, password, agent] = store.list() else {
+            panic!("three sessions are imported");
+        };
+        assert_eq!(cluster.environment, local.environment[..2]);
+        assert_eq!(password.pinned_fingerprint, None);
+        assert_eq!(password.auth, with_password.auth);
+        assert_eq!(agent.pinned_fingerprint.as_deref(), Some("SHA256:known"));
+    }
+
+    #[test]
+    fn imported_network_paths_are_refused_wherever_they_hide() {
+        let mut local = SessionRecord::local_terminal("Cluster");
+        for (value, allowed) in [
+            ("C:/kube/config", true),
+            (r"\\wsl.localhost\Ubuntu\home\me\config", true),
+            ("//wsl$/Ubuntu/config", true),
+            (r"\\evil\share\config", false),
+            (r"C:/kube/config;\\evil\share\config", false),
+            (r"\\?\UNC\evil\share", false),
+            ("/\\evil/share", false),
+            (r"\??\UNC\evil\share", false),
+            (r#""\\evil\share\config""#, false),
+        ] {
+            local.environment = vec![("KUBECONFIG".into(), value.into())];
+            assert_eq!(restrict_imported_session(local.clone()).is_ok(), allowed, "{value}");
+        }
+        let mut remote = remote_session();
+        remote.startup_directory = Some("//srv/data".into());
+        assert!(restrict_imported_session(remote).is_ok());
+        assert!(!is_network_path("COM3") && !is_network_path(r"\\.\COM10"));
+        assert!(is_network_path(r"\\.\UNC\evil\pipe"));
+    }
+
+    #[test]
+    fn an_imported_remote_desktop_asks_for_its_password_again() {
+        let mut desktop = remote_session();
+        desktop.protocol = Protocol::Rdp;
+        desktop.auth = AuthMethod::Password {
+            credential_ref: "work".into(),
+        };
+        let (imported, removed) = restrict_imported_session(desktop).unwrap();
+        assert_eq!(imported.auth, AuthMethod::None);
+        assert_eq!(removed, ["saved password"]);
     }
 
     #[test]

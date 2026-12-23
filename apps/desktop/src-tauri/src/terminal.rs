@@ -1,5 +1,6 @@
+use crate::output::PacedOutput;
 use mobarust_core::{
-    OutputBatcher, TerminalInputError, Utf8OutputDecoder, validate_session_environment,
+    TerminalInputError, Utf8OutputDecoder, validate_session_environment,
     validate_session_startup, validate_terminal_input,
 };
 use serde::{Deserialize, Serialize};
@@ -695,6 +696,8 @@ pub async fn list_wsl_distributions() -> Result<Vec<String>, TerminalError> {
     }
 }
 
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
 fn stream_output<R: Read + Send + 'static>(
     app: AppHandle,
     manager: TerminalManager,
@@ -730,22 +733,25 @@ fn stream_output<R: Read + Send + 'static>(
         return;
     }
 
-    let mut batcher = OutputBatcher::new(OUTPUT_BATCH_BYTES);
+    let mut output = PacedOutput::new(OUTPUT_BATCH_BYTES);
     let mut decoder = Utf8OutputDecoder::default();
     let mut last_exit_check = std::time::Instant::now();
     let mut exit_seen = false;
     loop {
-        match receiver.recv_timeout(Duration::from_millis(8)) {
+        let wait = output.due().map_or(EXIT_CHECK_INTERVAL, |due| {
+            due.saturating_duration_since(std::time::Instant::now())
+        });
+        match receiver.recv_timeout(wait) {
             Ok(bytes) => {
-                for chunk in batcher.push(&bytes) {
-                    emit_chunk(&app, &terminal_id, &mut decoder, chunk.bytes);
+                for bytes in output.push(&bytes, std::time::Instant::now()) {
+                    emit_chunk(&app, &terminal_id, &mut decoder, bytes);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(chunk) = batcher.flush() {
-                    emit_chunk(&app, &terminal_id, &mut decoder, chunk.bytes);
+                if let Some(bytes) = output.flush(std::time::Instant::now()) {
+                    emit_chunk(&app, &terminal_id, &mut decoder, bytes);
                 }
-                if last_exit_check.elapsed() >= Duration::from_millis(250) {
+                if last_exit_check.elapsed() >= EXIT_CHECK_INTERVAL {
                     // Two quiet checks in a row: the last output has been read.
                     if shell_exited(&manager, &terminal_id) {
                         if exit_seen {
@@ -757,8 +763,8 @@ fn stream_output<R: Read + Send + 'static>(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(chunk) = batcher.flush() {
-                    emit_chunk(&app, &terminal_id, &mut decoder, chunk.bytes);
+                if let Some(bytes) = output.flush(std::time::Instant::now()) {
+                    emit_chunk(&app, &terminal_id, &mut decoder, bytes);
                 }
                 break;
             }

@@ -20,8 +20,10 @@ const BADGES: Record<string, FileBadge> = {
 const BINARY = new Set(["jar", "war", "ear", "class", "jnlp", "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "iso", "img", "exe", "dll", "so", "bin", "msi", "rpm", "deb", "dmg",
   "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "mp3", "mp4", "avi", "mov", "mkv", "wav", "sqlite", "db", "woff", "woff2", "ttf", "pyc"]);
 
-/** Extensions that run code when opened with their default program. */
-const RUNS_CODE = new Set(["jar", "jnlp", "war"]);
+/** Extensions whose usual program only shows the file. Scripts, shortcuts, disk images and macro documents are left out. */
+const SAFE_TO_OPEN = new Set(["", "bashrc", "bash_profile", "bash_history", "bash_logout", "profile", "vimrc", "viminfo", "gitignore", "gitconfig", "txt", "log", "md", "csv", "tsv", "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "properties", "env", "sql", "css", "diff", "patch", "lock", "out", "err",
+  "java", "c", "h", "cpp", "cs", "go", "rs", "ts", "tsx", "jsx", "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "pdf", "docx", "xlsx", "pptx", "odt", "ods",
+  "mp3", "mp4", "avi", "mov", "mkv", "wav", "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"]);
 
 export function fileExtension(name: string): string {
   const dot = name.lastIndexOf(".");
@@ -36,6 +38,11 @@ export function opensAsText(name: string): boolean {
   return !BINARY.has(fileExtension(name));
 }
 
-export function runsCodeWhenOpened(name: string): boolean {
-  return RUNS_CODE.has(fileExtension(name));
+/** Whether a file from a server can be opened with its default program without asking. */
+export function isSafeToOpen(name: string): boolean {
+  // Windows ignores trailing dots and spaces, so "a.py. " is still a script.
+  // It also treats a file named just ".bat" as one.
+  const trimmed = name.replace(/[. ]+$/, "");
+  const dot = trimmed.lastIndexOf(".");
+  return SAFE_TO_OPEN.has(dot < 0 ? "" : trimmed.slice(dot + 1).toLowerCase());
 }

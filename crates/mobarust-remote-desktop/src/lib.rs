@@ -1218,7 +1218,9 @@ pub fn encode_event_frame(event: &HelperEvent) -> Result<Zeroizing<Vec<u8>>, Hel
     })
 }
 
-pub fn decode_event_frame(frame: &[u8]) -> Result<HelperEvent, HelperProtocolError> {
+/// Validates a framebuffer frame and returns its size without copying the
+/// pixels, or `None` when the frame holds another event.
+pub fn framebuffer_frame_size(frame: &[u8]) -> Result<Option<DisplaySize>, HelperProtocolError> {
     let body = frame_body(frame)?;
     if body.starts_with(FRAMEBUFFER_MAGIC) {
         if body.len() < FRAMEBUFFER_HEADER_BYTES {
@@ -1236,18 +1238,22 @@ pub fn decode_event_frame(frame: &[u8]) -> Result<HelperEvent, HelperProtocolErr
             height: u16::from_be_bytes([body[8], body[9]]),
         };
         display.validate()?;
-        let pixels = &body[FRAMEBUFFER_HEADER_BYTES..];
+        let actual = body.len() - FRAMEBUFFER_HEADER_BYTES;
         let expected = usize::from(display.width) * usize::from(display.height) * 4;
-        if pixels.len() != expected {
-            return Err(HelperProtocolError::InvalidFramebuffer {
-                expected,
-                actual: pixels.len(),
-            });
+        if actual != expected {
+            return Err(HelperProtocolError::InvalidFramebuffer { expected, actual });
         }
+        return Ok(Some(display));
+    }
+    Ok(None)
+}
+
+pub fn decode_event_frame(frame: &[u8]) -> Result<HelperEvent, HelperProtocolError> {
+    if let Some(display) = framebuffer_frame_size(frame)? {
         return Ok(HelperEvent::Framebuffer {
             width: display.width,
             height: display.height,
-            pixels: pixels.to_vec(),
+            pixels: frame_body(frame)?[FRAMEBUFFER_HEADER_BYTES..].to_vec(),
         });
     }
     let envelope: WireEnvelope<HelperEvent> = decode_frame(frame)?;

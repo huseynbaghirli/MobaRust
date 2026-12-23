@@ -124,9 +124,65 @@ impl<Frame> FrameHold<Frame> {
     }
 }
 
+/// The server may redraw far more often than a screen can show. Full pictures
+/// are large, so only the latest one is passed on, about 60 times a second.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+pub struct FramePace<Frame> {
+    waiting: Option<Frame>,
+    shown_at: Option<Instant>,
+}
+
+impl<Frame> Default for FramePace<Frame> {
+    fn default() -> Self {
+        Self {
+            waiting: None,
+            shown_at: None,
+        }
+    }
+}
+
+impl<Frame> FramePace<Frame> {
+    /// Returns the frame when it can be shown at once.
+    pub fn push(&mut self, frame: Frame, now: Instant) -> Option<Frame> {
+        self.waiting = Some(frame);
+        if self.due().is_some_and(|due| now < due) {
+            return None;
+        }
+        self.release(now)
+    }
+
+    /// When the waiting picture is due.
+    pub fn due(&self) -> Option<Instant> {
+        self.waiting.as_ref()?;
+        self.shown_at.map(|at| at + FRAME_INTERVAL)
+    }
+
+    pub fn release(&mut self, now: Instant) -> Option<Frame> {
+        let frame = self.waiting.take()?;
+        self.shown_at = Some(now);
+        Some(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_of_many_quick_pictures_is_shown() {
+        let start = Instant::now();
+        let at = |milliseconds| start + Duration::from_millis(milliseconds);
+        let mut pace = FramePace::default();
+        assert_eq!(pace.push(1, at(0)), Some(1));
+        assert_eq!(pace.due(), None);
+        assert_eq!(pace.push(2, at(3)), None);
+        assert_eq!(pace.push(3, at(9)), None);
+        assert_eq!(pace.due(), Some(at(16)));
+        assert_eq!(pace.release(at(16)), Some(3));
+        assert_eq!(pace.release(at(17)), None);
+        assert_eq!(pace.push(4, at(40)), Some(4));
+    }
 
     #[test]
     fn a_new_size_is_shown_once_the_server_is_quiet() {

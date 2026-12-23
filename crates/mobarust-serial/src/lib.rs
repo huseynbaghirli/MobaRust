@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const MAX_READ_BYTES: usize = 64 * 1024;
+/// Longest time a quiet read keeps the port from being written.
+const MAX_READ_WAIT: Duration = Duration::from_millis(30);
 const MAX_DEVICE_PATH_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
@@ -304,12 +306,16 @@ impl SerialConnection {
             return Err(SerialError::Closed);
         }
         let maximum = maximum.clamp(1, MAX_READ_BYTES);
+        let read_wait = self.options.io_timeout.min(MAX_READ_WAIT);
         let port = Arc::clone(&self.port);
         let operation = tokio::task::spawn_blocking(move || {
             let mut guard = port.lock().map_err(|_| SerialError::Worker)?;
             let Some(port) = guard.as_mut() else {
                 return Err(SerialError::Closed);
             };
+            // The port cannot be written while a read waits for the device.
+            port.set_timeout(read_wait)
+                .map_err(|error| classify_io_error("read", error.into()))?;
             let mut buffer = vec![0_u8; maximum];
             match std::io::Read::read(&mut **port, &mut buffer) {
                 Ok(read) => {
@@ -337,12 +343,15 @@ impl SerialConnection {
         }
         let bytes = bytes.to_vec();
         let length = bytes.len();
+        let write_wait = self.options.io_timeout;
         let port = Arc::clone(&self.port);
         let operation = tokio::task::spawn_blocking(move || {
             let mut guard = port.lock().map_err(|_| SerialError::Worker)?;
             let Some(port) = guard.as_mut() else {
                 return Err(SerialError::Closed);
             };
+            port.set_timeout(write_wait)
+                .map_err(|error| classify_io_error("write", error.into()))?;
             std::io::Write::write_all(&mut **port, &bytes)
                 .map(|()| length)
                 .map_err(|error| classify_io_error("write", error))

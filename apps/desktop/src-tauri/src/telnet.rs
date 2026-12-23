@@ -1,3 +1,4 @@
+use crate::output::push_pending_output;
 use mobarust_core::{
     ConnectionState, TerminalInputError, Utf8OutputDecoder, validate_terminal_input,
 };
@@ -11,7 +12,6 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const COMMAND_CAPACITY: usize = 64;
-const PENDING_OUTPUT_CHUNKS: usize = 32;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -218,10 +218,7 @@ impl TelnetManager {
             if state.attached {
                 true
             } else {
-                state.pending_output.push(data.clone());
-                if state.pending_output.len() > PENDING_OUTPUT_CHUNKS {
-                    state.pending_output.remove(0);
-                }
+                push_pending_output(&mut state.pending_output, data.clone());
                 false
             }
         } else {

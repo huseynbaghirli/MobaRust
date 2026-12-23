@@ -916,7 +916,8 @@ fn reviewed_parser_markers(markers: &str, parser: &str) -> bool {
             line.split_once('\0')
                 .is_some_and(|(path, _)| path == "vendor/russh/src/keys/format/mod.rs")
         })
-        && Sha256::digest(parser.as_bytes())
+        // Windows checkouts may use CRLF; the reviewed text is the same.
+        && Sha256::digest(parser.replace("\r\n", "\n").as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()

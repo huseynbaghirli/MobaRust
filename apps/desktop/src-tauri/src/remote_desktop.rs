@@ -5,6 +5,7 @@ use mobarust_remote_desktop::{
     MAX_DOMAIN_BYTES, MAX_GATEWAY_ENDPOINT_BYTES, MAX_HOST_BYTES,
     MAX_REMOTE_DESKTOP_RECONNECT_ATTEMPTS, MAX_USERNAME_BYTES, ReconnectPolicy,
     VNC_TRANSPORT_INSECURE_TCP, VNC_TRANSPORT_LOOPBACK_ONLY, decode_event_frame,
+    framebuffer_frame_size,
     encode_command_frame, read_frame, validate_gateway_endpoint, validate_rdp_color_depth,
     vnc_keysym_is_supported, write_frame_with_timeout,
 };
@@ -761,7 +762,16 @@ async fn read_helper_events(
                 break;
             }
         };
-        let event = match decode_event_frame(&frame) {
+        // The pixels stay in `frame`; the event only announces their size.
+        let decoded = framebuffer_frame_size(&frame).and_then(|size| match size {
+            Some(size) => Ok(HelperEvent::Framebuffer {
+                width: size.width,
+                height: size.height,
+                pixels: Vec::new(),
+            }),
+            None => decode_event_frame(&frame),
+        });
+        let event = match decoded {
             Ok(event) => event,
             Err(_) => {
                 if claim_unexpected_helper_exit(&stop_requested) {

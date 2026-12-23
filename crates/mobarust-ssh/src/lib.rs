@@ -39,6 +39,8 @@ const MAX_KEYBOARD_INTERACTIVE_PROMPTS: usize = 8;
 const MAX_KEYBOARD_INTERACTIVE_ROUNDS: usize = 16;
 const MAX_KEYBOARD_INTERACTIVE_TEXT_BYTES: usize = 4096;
 const FILE_OPERATION_TIMEOUT: Duration = Duration::from_secs(12);
+/// Most 64 KiB reads one download keeps in flight, about one channel window.
+const DOWNLOAD_READ_AHEAD: usize = 32;
 pub const MAX_KEYBOARD_INTERACTIVE_RESPONSE_BYTES: usize = 16 * 1024;
 const INTERACTIVE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PRIVATE_KEY_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -900,6 +902,8 @@ pub struct SshConnection {
     lifecycle: Mutex<ConnectionLifecycle>,
     disconnect_guard: AsyncMutex<()>,
     parent: Option<Arc<SshConnection>>,
+    /// Kept open so that browsing folders does not set up a channel each time.
+    listing_session: AsyncMutex<Option<Arc<russh_sftp::client::RawSftpSession>>>,
     forwarded_channels: AsyncMutex<mpsc::Receiver<SshForwardedChannel>>,
     x11_channels: AsyncMutex<mpsc::Receiver<SshX11Channel>>,
     x11: Option<X11ForwardingOptions>,
@@ -1346,6 +1350,7 @@ impl SshConnection {
             lifecycle: Mutex::new(lifecycle),
             disconnect_guard: AsyncMutex::new(()),
             parent,
+            listing_session: AsyncMutex::new(None),
             forwarded_channels: AsyncMutex::new(forwarded_channels),
             x11_channels: AsyncMutex::new(x11_channels),
             x11,
@@ -1595,6 +1600,58 @@ impl SshConnection {
             handle: self.handle.clone(),
             listing_session: AsyncMutex::new(None),
         })
+    }
+
+    /// Lists a directory by its resolved absolute path, so a caller can show
+    /// where it is. A path the server cannot resolve is listed as given.
+    pub async fn list_directory(
+        &self,
+        path: impl Into<String>,
+    ) -> Result<Vec<RemoteEntry>, SshError> {
+        let path = path.into();
+        let (session, reused) = self.shared_listing_session().await?;
+        let result = list_resolved_directory(&session, &path).await;
+        let Err(error) = &result else {
+            return result;
+        };
+        if !listing_session_failed(error) {
+            return result;
+        }
+        self.forget_listing_session(&session).await;
+        // A server may have closed the idle session; a new one tells whether
+        // the listing itself fails. A timeout is not repeated.
+        if !reused || matches!(error, SshError::Timeout) {
+            return result;
+        }
+        let (session, _) = self.shared_listing_session().await?;
+        let result = list_resolved_directory(&session, &path).await;
+        if result.as_ref().is_err_and(listing_session_failed) {
+            self.forget_listing_session(&session).await;
+        }
+        result
+    }
+
+    async fn shared_listing_session(
+        &self,
+    ) -> Result<(Arc<russh_sftp::client::RawSftpSession>, bool), SshError> {
+        let mut shared = self.listing_session.lock().await;
+        if let Some(session) = shared.as_ref() {
+            return Ok((Arc::clone(session), true));
+        }
+        let session = Arc::new(open_listing_session(self.handle.clone()).await?);
+        *shared = Some(Arc::clone(&session));
+        Ok((session, false))
+    }
+
+    async fn forget_listing_session(&self, failed: &Arc<russh_sftp::client::RawSftpSession>) {
+        let mut shared = self.listing_session.lock().await;
+        if shared
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(session, failed))
+        {
+            *shared = None;
+        }
+        // It closes when its last user drops it; another listing may still succeed.
     }
 
     pub async fn scp_upload<R>(
@@ -2180,6 +2237,8 @@ fn connection_parts_for(
         // Setup deadlines are enforced around connect/auth/channel operations;
         // quiet established sessions must survive those deadlines.
         keepalive_interval,
+        // Send each key at once instead of waiting for the last one's ACK.
+        nodelay: true,
         ..Default::default()
     });
     ConnectionParts {
@@ -2831,127 +2890,23 @@ impl SftpConnection {
     }
 
     pub async fn read_dir(&self, path: impl Into<String>) -> Result<Vec<RemoteEntry>, SshError> {
-        use russh_sftp::{client::error::Error, protocol::StatusCode};
-
         let path = path.into();
         let mut listing_session = self.listing_session.lock().await;
-        if listing_session.is_none() {
-            let deadline = tokio::time::Instant::now() + FILE_OPERATION_TIMEOUT;
-            let stream = open_sftp_stream(self.handle.clone(), deadline).await?;
-            let raw_session = russh_sftp::client::RawSftpSession::new(stream);
-            raw_session.set_timeout(12);
-            tokio::time::timeout_at(deadline, raw_session.init())
-                .await
-                .map_err(|_| SshError::Timeout)?
-                .map_err(map_sftp_error)?;
-            *listing_session = Some(raw_session);
-        }
-
-        let session = listing_session
-            .as_ref()
-            .expect("listing session initialized");
+        let session = match listing_session.as_mut() {
+            Some(session) => session,
+            None => listing_session.insert(open_listing_session(self.handle.clone()).await?),
+        };
         let directory = session
             .opendir(path.clone())
             .await
             .map_err(map_sftp_error)?;
-        let mut entries = Vec::new();
-        let mut received_entries = 0_usize;
-        let mut text_bytes = 0_usize;
-        let deadline = tokio::time::Instant::now() + FILE_OPERATION_TIMEOUT;
-        let mut result = Ok(());
-        loop {
-            let reply =
-                match tokio::time::timeout_at(deadline, session.readdir(directory.handle.as_str()))
-                    .await
-                {
-                    Ok(reply) => reply,
-                    Err(_) => {
-                        result = Err(SshError::Timeout);
-                        break;
-                    }
-                };
-            match reply {
-                Ok(batch) => {
-                    if let Err(error) = validate_sftp_directory_batch(batch.files.len()) {
-                        result = Err(error);
-                        break;
-                    }
-                    for file in batch.files {
-                        let dot_entry = file.filename == "." || file.filename == "..";
-                        received_entries = received_entries.saturating_add(1);
-                        text_bytes = text_bytes
-                            .saturating_add(file.filename.len())
-                            .saturating_add(file.longname.len())
-                            .saturating_add(file.attrs.user.as_deref().map_or(0, str::len))
-                            .saturating_add(file.attrs.group.as_deref().map_or(0, str::len));
-                        if !dot_entry {
-                            // Charge the derived action path before allocating it.
-                            text_bytes = text_bytes
-                                .saturating_add(path.len())
-                                .saturating_add(file.filename.len())
-                                .saturating_add(usize::from(
-                                    !path.is_empty() && !path.ends_with('/'),
-                                ));
-                        }
-                        if let Err(error) = ensure_sftp_directory_capacity(
-                            entries.len().saturating_add(usize::from(!dot_entry)),
-                            received_entries,
-                            text_bytes,
-                        ) {
-                            result = Err(error);
-                            break;
-                        }
-                        if dot_entry {
-                            continue;
-                        }
-                        let metadata = file.attrs;
-                        let file_type = metadata.permissions.map(|mode| mode & SFTP_FILE_TYPE_MASK);
-                        let entry_path = match sftp_entry_path(&path, &file.filename) {
-                            Ok(path) => path,
-                            Err(error) => {
-                                result = Err(error);
-                                break;
-                            }
-                        };
-                        entries.push(RemoteEntry {
-                            name: file.filename,
-                            path: entry_path,
-                            size: metadata.size,
-                            is_directory: file_type == Some(SFTP_DIRECTORY_TYPE),
-                            is_regular: file_type == Some(SFTP_REGULAR_TYPE),
-                            is_symlink: file_type == Some(SFTP_SYMLINK_TYPE),
-                            modified_unix_seconds: metadata.mtime.map(u64::from),
-                            uid: metadata.uid,
-                            owner: metadata.user,
-                            gid: metadata.gid,
-                            group: metadata.group,
-                            permissions: metadata.permissions,
-                        });
-                    }
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
-                Err(error) => {
-                    result = Err(map_sftp_error(error));
-                    break;
-                }
-            }
-        }
+        let result = read_directory_entries(session, &directory.handle, &path).await;
         let close_result = session
             .close(directory.handle)
             .await
             .map_err(map_sftp_error);
-        match result {
-            Err(error) => {
-                let _ = close_result;
-                return Err(error);
-            }
-            Ok(()) => {
-                close_result?;
-            }
-        }
+        let entries = result?;
+        close_result?;
         Ok(entries)
     }
 
@@ -3529,6 +3484,7 @@ impl SftpConnection {
             if metadata.file_type() != russh_sftp::protocol::FileType::File {
                 return Err(SshError::RemoteDownloadSourceUnsupported);
             }
+            file.set_read_ahead(DOWNLOAD_READ_AHEAD);
             copy_with_cancel(&mut file, destination, cancel, on_progress, self, true).await
         }
         .await;
@@ -3870,6 +3826,147 @@ impl Drop for PendingSftpChannel {
             drop(channel.into_stream());
         }
     }
+}
+
+async fn open_listing_session(
+    handle: Arc<client::Handle<ClientHandler>>,
+) -> Result<russh_sftp::client::RawSftpSession, SshError> {
+    let deadline = tokio::time::Instant::now() + FILE_OPERATION_TIMEOUT;
+    let stream = open_sftp_stream(handle, deadline).await?;
+    let session = russh_sftp::client::RawSftpSession::new(stream);
+    session.set_timeout(12);
+    tokio::time::timeout_at(deadline, session.init())
+        .await
+        .map_err(|_| SshError::Timeout)?
+        .map_err(map_sftp_error)?;
+    Ok(session)
+}
+
+/// Whether the SFTP session, rather than the requested folder, is at fault.
+fn listing_session_failed(error: &SshError) -> bool {
+    matches!(
+        error,
+        SshError::SftpConnectionLost
+            | SshError::SftpIo
+            | SshError::SftpProtocol
+            | SshError::SftpLimit
+            | SshError::Timeout
+    )
+}
+
+async fn list_resolved_directory(
+    session: &Arc<russh_sftp::client::RawSftpSession>,
+    path: &str,
+) -> Result<Vec<RemoteEntry>, SshError> {
+    // Both only read, so asking for them together saves a round trip.
+    let (resolved, directory) = tokio::join!(session.realpath(path), session.opendir(path));
+    let handle = directory.map_err(map_sftp_error)?.handle;
+    let resolved = resolved
+        .ok()
+        .and_then(|name| name.files.into_iter().next())
+        .map_or_else(|| path.to_owned(), |file| file.filename);
+    let result = read_directory_entries(session, &handle, &resolved).await;
+    // The listing is complete; the caller need not wait for the close reply.
+    let session = Arc::clone(session);
+    tokio::spawn(async move {
+        let _ = session.close(handle).await;
+    });
+    result
+}
+
+async fn read_directory_entries(
+    session: &russh_sftp::client::RawSftpSession,
+    handle: &str,
+    path: &str,
+) -> Result<Vec<RemoteEntry>, SshError> {
+    use russh_sftp::{client::error::Error, protocol::StatusCode};
+
+    let mut entries = Vec::new();
+    let mut received_entries = 0_usize;
+    let mut text_bytes = 0_usize;
+    let deadline = tokio::time::Instant::now() + FILE_OPERATION_TIMEOUT;
+    let mut result = Ok(());
+    loop {
+        let reply =
+            match tokio::time::timeout_at(deadline, session.readdir(handle))
+                .await
+            {
+                Ok(reply) => reply,
+                Err(_) => {
+                    result = Err(SshError::Timeout);
+                    break;
+                }
+            };
+        match reply {
+            Ok(batch) => {
+                if let Err(error) = validate_sftp_directory_batch(batch.files.len()) {
+                    result = Err(error);
+                    break;
+                }
+                for file in batch.files {
+                    let dot_entry = file.filename == "." || file.filename == "..";
+                    received_entries = received_entries.saturating_add(1);
+                    text_bytes = text_bytes
+                        .saturating_add(file.filename.len())
+                        .saturating_add(file.longname.len())
+                        .saturating_add(file.attrs.user.as_deref().map_or(0, str::len))
+                        .saturating_add(file.attrs.group.as_deref().map_or(0, str::len));
+                    if !dot_entry {
+                        // Charge the derived action path before allocating it.
+                        text_bytes = text_bytes
+                            .saturating_add(path.len())
+                            .saturating_add(file.filename.len())
+                            .saturating_add(usize::from(
+                                !path.is_empty() && !path.ends_with('/'),
+                            ));
+                    }
+                    if let Err(error) = ensure_sftp_directory_capacity(
+                        entries.len().saturating_add(usize::from(!dot_entry)),
+                        received_entries,
+                        text_bytes,
+                    ) {
+                        result = Err(error);
+                        break;
+                    }
+                    if dot_entry {
+                        continue;
+                    }
+                    let metadata = file.attrs;
+                    let file_type = metadata.permissions.map(|mode| mode & SFTP_FILE_TYPE_MASK);
+                    let entry_path = match sftp_entry_path(path, &file.filename) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    };
+                    entries.push(RemoteEntry {
+                        name: file.filename,
+                        path: entry_path,
+                        size: metadata.size,
+                        is_directory: file_type == Some(SFTP_DIRECTORY_TYPE),
+                        is_regular: file_type == Some(SFTP_REGULAR_TYPE),
+                        is_symlink: file_type == Some(SFTP_SYMLINK_TYPE),
+                        modified_unix_seconds: metadata.mtime.map(u64::from),
+                        uid: metadata.uid,
+                        owner: metadata.user,
+                        gid: metadata.gid,
+                        group: metadata.group,
+                        permissions: metadata.permissions,
+                    });
+                }
+                if result.is_err() {
+                    break;
+                }
+            }
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
+            Err(error) => {
+                result = Err(map_sftp_error(error));
+                break;
+            }
+        }
+    }
+    result.map(|()| entries)
 }
 
 async fn open_sftp_stream(

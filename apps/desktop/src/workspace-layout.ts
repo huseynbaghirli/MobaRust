@@ -98,6 +98,12 @@ export function inFolder(folder: string, path: string): boolean {
   return folder === path || folder.startsWith(`${path}/`);
 }
 
+/** Whether a session's folder is one of these folders or lies inside one. */
+export function inAnyFolder(folder: string | null | undefined, paths: readonly string[]): boolean {
+  const own = normalizeFolder(folder, "Unfiled");
+  return paths.some((path) => inFolder(own, path));
+}
+
 export function sshSessionIdsByFolder(rows: { id?: string; type: string; folder?: string | null }[]): Map<string, string[]> {
   const idsByFolder = new Map<string, string[]>();
   for (const { id, type, folder } of rows) {
@@ -194,7 +200,7 @@ export function groupHue(folder: string | null | undefined): string | undefined 
   return `var(--g${(hash % GROUP_HUES) + 1})`;
 }
 
-const MAX_PINNED_GROUPS = 50;
+export const MAX_PINNED_GROUPS = 50;
 const MAX_RESTORED_TABS = 20;
 const RESTORABLE_SHELLS = ["default", "powershell", "cmd", "bash", "zsh", "fish"] as const;
 const shortText = (value: unknown, max: number): value is string => typeof value === "string" && value.length > 0 && value.length <= max && ![...value].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);

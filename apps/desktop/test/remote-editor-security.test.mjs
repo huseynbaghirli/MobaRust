@@ -75,6 +75,7 @@ assert.equal(shouldConfirmTerminalPaste("single line", true), false);
 assert.equal(shouldConfirmTerminalPaste("first\nsecond", false), false);
 assert.equal(prepareTerminalPaste("first\r\nsecond\nthird", false), "first\rsecond\rthird");
 assert.equal(prepareTerminalPaste("first\nsecond", true), "\x1b[200~first\rsecond\x1b[201~");
+assert.equal(prepareTerminalPaste("a\x1b[201~\nrm", true), "\x1b[200~a\u241b[201~\rrm\x1b[201~");
 {
   let finishPending;
   let settled = false;

@@ -5,6 +5,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncSeek, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -29,8 +30,55 @@ const READ_OVERHEAD_LENGTH: u32 = 9;
 // write packet overhead excluding handle: type(1) + id(4) + handle_len(4) + offset(8) + data_len(4)
 const WRITE_OVERHEAD_LENGTH: u32 = 21;
 
+// Every server must accept reads of this size.
+const MIN_READ_AHEAD_LENGTH: usize = 32 * 1024;
+// Queue at most this much delay on a slow link, so a download does not hold up
+// other channels of the same connection.
+const READ_AHEAD_GROW_BELOW: Duration = Duration::from_millis(100);
+const READ_AHEAD_SHRINK_ABOVE: Duration = Duration::from_millis(250);
+
+struct AheadRead {
+    offset: u64,
+    len: usize,
+    sent: Instant,
+    reply: PendingRequest,
+}
+
+/// Sequential reads requested before the caller asks for them.
+struct ReadAhead {
+    max: usize,
+    window: usize,
+    max_len: usize,
+    fastest: Duration,
+    queue: VecDeque<AheadRead>,
+}
+
+impl ReadAhead {
+    fn adapt(&mut self, taken: Duration) {
+        self.fastest = self.fastest.min(taken);
+        let queued = taken - self.fastest;
+        if queued < READ_AHEAD_GROW_BELOW {
+            self.window = (self.window + 1).min(self.max);
+        } else if queued > READ_AHEAD_SHRINK_ABOVE {
+            self.window = (self.window - 1).max(1);
+        }
+    }
+
+    /// A server that answers with less than asked gets smaller requests, and
+    /// one that still does so is read one request at a time.
+    fn short_reply(&mut self, requested: usize, received: usize) {
+        self.queue.clear();
+        if requested <= MIN_READ_AHEAD_LENGTH {
+            self.max = 1;
+            self.window = 1;
+        }
+        self.max_len = received.max(MIN_READ_AHEAD_LENGTH);
+    }
+}
+
 struct FileState {
     f_read: StateFn<Option<Vec<u8>>>,
+    ahead: Option<ReadAhead>,
     read_buffer: io::Cursor<Vec<u8>>,
     f_seek: StateFn<u64>,
     f_flush: StateFn<()>,
@@ -70,6 +118,7 @@ impl File {
             handle,
             state: FileState {
                 f_read: None,
+                ahead: None,
                 read_buffer: io::Cursor::default(),
                 f_seek: None,
                 f_flush: None,
@@ -83,6 +132,106 @@ impl File {
             shutdown_failed: false,
             features,
         }
+    }
+
+    /// Lets sequential reads keep up to `requests` reads in flight. Meant for
+    /// copying a whole file; one request at a time stays the default.
+    pub fn set_read_ahead(&mut self, requests: usize) {
+        self.forget_reads();
+        self.state.ahead = (requests > 1).then(|| ReadAhead {
+            max: requests,
+            window: 2,
+            max_len: usize::MAX,
+            fastest: Duration::MAX,
+            queue: VecDeque::new(),
+        });
+    }
+
+    fn forget_reads(&mut self) {
+        self.state.f_read = None;
+        self.state.read_buffer = io::Cursor::default();
+        if let Some(ahead) = self.state.ahead.as_mut() {
+            ahead.queue.clear();
+        }
+    }
+
+    /// Data at the current position, or `None` at the end of the file.
+    fn poll_read_ahead(
+        &mut self,
+        cx: &mut Context<'_>,
+        len: usize,
+    ) -> Poll<io::Result<Option<Vec<u8>>>> {
+        let ahead = self.state.ahead.as_mut().expect("read-ahead is on");
+        let len = len.min(ahead.max_len);
+        while ahead.queue.len() < ahead.window {
+            let offset = ahead
+                .queue
+                .back()
+                .map_or(self.pos, |last| last.offset + last.len as u64);
+            let len = (u64::MAX - offset).min(len as u64) as usize;
+            if len == 0 {
+                break;
+            }
+            let reply = self
+                .session
+                .read_nowait(self.handle.clone(), offset, len as u32)
+                .map_err(io::Error::other)?;
+            ahead.queue.push_back(AheadRead {
+                offset,
+                len,
+                sent: Instant::now(),
+                reply,
+            });
+        }
+
+        let oldest = ahead.queue.front_mut().expect("a read was requested");
+        let reply = ready!(Pin::new(&mut oldest.reply).poll(cx));
+        let read = ahead.queue.pop_front().expect("the read just completed");
+        let result = match reply {
+            Ok(Ok(Packet::Data(data))) if data.data.len() <= read.len => {
+                if data.data.len() < read.len {
+                    ahead.short_reply(read.len, data.data.len());
+                } else {
+                    ahead.adapt(read.sent.elapsed());
+                }
+                return Poll::Ready(Ok(Some(data.data)));
+            }
+            Ok(Ok(Packet::Status(status))) if status.status_code == StatusCode::Eof => Ok(None),
+            Ok(Ok(Packet::Data(_))) => Err(io::Error::other(Error::UnexpectedBehavior(
+                "data exceeds requested read length".to_owned(),
+            ))),
+            Ok(Ok(Packet::Status(status))) => Err(io::Error::other(Error::Status(status))),
+            Ok(Ok(_)) => Err(io::Error::other(Error::UnexpectedPacket)),
+            Ok(Err(error)) => Err(io::Error::other(error)),
+            Err(_) => Err(io::Error::other(Error::UnexpectedBehavior(
+                "sender dropped".into(),
+            ))),
+        };
+        // Later reads are past the end or no longer trustworthy.
+        ahead.queue.clear();
+        Poll::Ready(result)
+    }
+
+    /// Clamps one read to the packet and server limits and the offset space.
+    fn next_read_len(&self, wanted: usize) -> io::Result<usize> {
+        let packet_read_len = self
+            .features
+            .max_packet_len
+            .saturating_sub(READ_OVERHEAD_LENGTH) as u64;
+        let max_read_len = self
+            .features
+            .limits
+            .and_then(|l| l.read_len)
+            .unwrap_or(packet_read_len)
+            .min(packet_read_len)
+            .min(u64::MAX - self.pos) as usize;
+        if max_read_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SFTP packet limit leaves no room for file data",
+            ));
+        }
+        Ok(wanted.min(max_read_len))
     }
 
     fn ensure_open(&self) -> io::Result<()> {
@@ -209,50 +358,38 @@ impl AsyncRead for File {
             )));
         }
         if file.state.read_buffer.position() == file.state.read_buffer.get_ref().len() as u64 {
-            let poll = Pin::new(match file.state.f_read.as_mut() {
-                Some(f) => f,
-                None => {
-                    let session = file.session.clone();
-                    let packet_read_len =
-                        file.features
-                            .max_packet_len
-                            .saturating_sub(READ_OVERHEAD_LENGTH) as u64;
-                    let max_read_len = file
-                        .features
-                        .limits
-                        .and_then(|l| l.read_len)
-                        .unwrap_or(packet_read_len)
-                        .min(packet_read_len)
-                        .min(u64::MAX - file.pos) as usize;
-                    if max_read_len == 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "SFTP packet limit leaves no room for file data",
-                        )));
-                    }
+            let poll = if file.state.ahead.is_some() {
+                let len = file.next_read_len(buf.remaining())?;
+                file.poll_read_ahead(cx, len)
+            } else {
+                let poll = Pin::new(match file.state.f_read.as_mut() {
+                    Some(f) => f,
+                    None => {
+                        let len = file.next_read_len(buf.remaining())?;
+                        let session = file.session.clone();
+                        let file_handle = file.handle.clone();
 
-                    let file_handle = file.handle.clone();
+                        let offset = file.pos;
 
-                    let offset = file.pos;
-                    let len = usize::min(buf.remaining(), max_read_len);
-
-                    file.state.f_read.get_or_insert(Box::pin(async move {
-                        let result = session.read(file_handle, offset, len as u32).await;
-                        match result {
-                            Ok(data) => Ok(Some(data.data)),
-                            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
-                                Ok(None)
+                        file.state.f_read.get_or_insert(Box::pin(async move {
+                            let result = session.read(file_handle, offset, len as u32).await;
+                            match result {
+                                Ok(data) => Ok(Some(data.data)),
+                                Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
+                                    Ok(None)
+                                }
+                                Err(e) => Err(io::Error::other(e)),
                             }
-                            Err(e) => Err(io::Error::other(e)),
-                        }
-                    }))
-                }
-            })
-            .poll(cx);
+                        }))
+                    }
+                })
+                .poll(cx);
 
-            if poll.is_ready() {
-                file.state.f_read = None;
-            }
+                if poll.is_ready() {
+                    file.state.f_read = None;
+                }
+                poll
+            };
 
             match ready!(poll)? {
                 None => return Poll::Ready(Ok(())),
@@ -311,8 +448,7 @@ impl AsyncSeek for File {
                 let position = ready!(Pin::new(f).poll(cx));
                 self.state.f_seek = None;
                 self.pos = position?;
-                self.state.f_read = None;
-                self.state.read_buffer = io::Cursor::default();
+                self.forget_reads();
                 Poll::Ready(Ok(self.pos))
             }
         }
@@ -370,8 +506,7 @@ impl AsyncWrite for File {
 
         match self.session.write_nowait(handle, offset, data) {
             Ok(rx) => {
-                self.state.f_read = None;
-                self.state.read_buffer = io::Cursor::default();
+                self.forget_reads();
                 self.pos += len as u64;
                 self.state.write_acks.push_back(rx);
                 Poll::Ready(Ok(len))
@@ -430,8 +565,7 @@ impl AsyncWrite for File {
             self.closing = true;
             // Retire borrowed operations before draining writes. A cancelled
             // caller must not resume another handle request after CLOSE starts.
-            self.state.f_read = None;
-            self.state.read_buffer = io::Cursor::default();
+            self.forget_reads();
             self.state.f_seek = None;
             self.state.f_flush = None;
         }
@@ -461,8 +595,7 @@ impl AsyncWrite for File {
 
         self.state.f_shutdown = None;
         self.closed = true;
-        self.state.f_read = None;
-        self.state.read_buffer = io::Cursor::default();
+        self.forget_reads();
         let result = self.state.shutdown_error.take().map_or(result, Err);
         self.shutdown_failed = result.is_err();
         Poll::Ready(result)
