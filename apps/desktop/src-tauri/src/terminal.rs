@@ -44,6 +44,8 @@ pub enum TerminalError {
     Wait(#[source] std::io::Error),
     #[error("local terminal target is not available on this platform")]
     UnsupportedTarget,
+    #[error("the WSL user name is invalid")]
+    InvalidWslUsername,
     #[error("WSL distribution name is invalid")]
     InvalidWslDistribution,
     #[error("local terminal working directory is invalid")]
@@ -83,6 +85,8 @@ pub enum LocalTerminalTarget {
     #[serde(rename = "wsl")]
     Wsl {
         distribution: String,
+        #[serde(default)]
+        username: Option<String>,
         #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
@@ -263,14 +267,18 @@ impl TerminalManager {
             }
             LocalTerminalTarget::Wsl {
                 distribution,
+                username,
                 cwd,
                 environment,
                 startup_command,
             } => {
                 let distribution = validate_wsl_distribution(&distribution)?;
+                if username.as_deref().is_some_and(|name| !valid_linux_username(name)) {
+                    return Err(TerminalError::InvalidWslUsername);
+                }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    let _ = (distribution, cwd, environment, startup_command);
+                    let _ = (distribution, username, cwd, environment, startup_command);
                     return Err(TerminalError::UnsupportedTarget);
                 }
                 #[cfg(target_os = "windows")]
@@ -278,6 +286,10 @@ impl TerminalManager {
                     let mut command = portable_pty::CommandBuilder::new("wsl.exe");
                     command.arg("--distribution");
                     command.arg(distribution);
+                    if let Some(username) = username {
+                        command.arg("--user");
+                        command.arg(username);
+                    }
                     if let Some(cwd) = cwd {
                         command.arg("--cd");
                         command.arg(cwd);
@@ -579,6 +591,16 @@ fn cleanup_child(child: &mut dyn portable_pty::Child) -> Result<(), TerminalErro
     Ok(())
 }
 
+/// The characters `useradd` accepts, which also rules out a leading option dash.
+fn valid_linux_username(name: &str) -> bool {
+    let mut characters = name.chars();
+    name.len() <= 32
+        && characters
+            .next()
+            .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && characters.all(|next| next.is_ascii_alphanumeric() || "_.-".contains(next))
+}
+
 fn validate_wsl_distribution(distribution: &str) -> Result<String, TerminalError> {
     if distribution.chars().any(char::is_control) {
         return Err(TerminalError::InvalidWslDistribution);
@@ -592,8 +614,10 @@ fn validate_wsl_distribution(distribution: &str) -> Result<String, TerminalError
 
 #[cfg(any(target_os = "windows", test))]
 fn parse_wsl_distributions(bytes: &[u8]) -> Vec<String> {
-    let text = if bytes.starts_with(&[0xff, 0xfe]) {
-        let units = bytes[2..]
+    let marked = bytes.starts_with(&[0xff, 0xfe]);
+    // wsl.exe writes UTF-16 without a byte order mark when its output is piped.
+    let text = if marked || bytes.contains(&0) && !bytes.starts_with(&[0xfe, 0xff]) {
+        let units = bytes[if marked { 2 } else { 0 }..]
             .as_chunks::<2>()
             .0
             .iter()
@@ -820,6 +844,29 @@ mod tests {
     // Let the selected shell print readiness, then use a plain reader for the PTY exchange.
     const UNIX_PTY_ROUND_TRIP: &str = "printf 'MOBARUST_PTY_OK\\n'; \
         exec /bin/sh -c 'read line; printf \"INPUT:%s\\n\" \"$line\"; read done'";
+
+    #[test]
+    fn wsl_lists_are_read_with_and_without_a_byte_order_mark() {
+        let plain: Vec<u8> = "Ubuntu\r\nUbuntu-22.04\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let marked = [&[0xff, 0xfe][..], &plain].concat();
+        for bytes in [&plain[..], &marked, b"Ubuntu\r\nUbuntu-22.04\r\n"] {
+            assert_eq!(parse_wsl_distributions(bytes), ["Ubuntu", "Ubuntu-22.04"]);
+        }
+        assert!(parse_wsl_distributions(b"").is_empty());
+    }
+
+    #[test]
+    fn wsl_user_names_cannot_be_options() {
+        for good in ["root", "deploy", "a.b-c_1"] {
+            assert!(valid_linux_username(good));
+        }
+        for bad in ["", "-u", "--exec", "a b", "1x", "a;b", &"a".repeat(33)] {
+            assert!(!valid_linux_username(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn tilde_means_the_home_folder() {

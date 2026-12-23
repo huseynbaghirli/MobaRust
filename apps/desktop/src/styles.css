@@ -1163,3 +1163,27 @@ body.tab-dragging { overflow: clip; touch-action: none; overscroll-behavior: non
 .session-icon.type-k8s svg { color: #5b8def; }
 .session-icon.type-telnet svg { color: #c792ea; }
 .session-icon.type-serial svg { color: #f0883e; }
+
+/* The file panel can shrink until only the start of each name is left */
+.sftp-dock { min-width: 110px; container: sftp-dock / inline-size; }
+@container sftp-dock (max-width: 300px) {
+  .remote-files-docked .remote-files-toolbar { padding-inline: 6px; }
+  .remote-files-docked .remote-files-toolbar-actions { flex-wrap: wrap; gap: 2px; }
+  .remote-files-docked .remote-file-main { padding-inline: 4px; }
+}
+@container sftp-dock (max-width: 230px) {
+  .remote-files-docked .remote-file-main small { display: none; }
+  /* The same actions are in the right-click menu. */
+  .remote-files-docked .remote-file-row:is(:hover, :focus-within) .remote-file-action { display: none; }
+}
+
+/* New session: one row of session types, each with its icon */
+.session-type-bar { display: flex; flex: none; flex-wrap: wrap; gap: 2px; margin: 0 -6px; padding: 10px 0 12px; border-bottom: 1px solid var(--line); }
+.session-type-bar button { display: flex; flex: 1 1 60px; flex-direction: column; align-items: center; gap: 7px; min-width: 60px; padding: 9px 2px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); font-size: 12px; }
+.session-type-bar button:hover { background: color-mix(in srgb, var(--text) 7%, transparent); }
+.session-type-bar button[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent, #2f81f7) 60%, transparent); background: color-mix(in srgb, var(--accent, #2f81f7) 18%, transparent); font-weight: 600; }
+.session-type-bar .session-icon { display: grid; place-items: center; width: 26px; height: 24px; flex: none; }
+.session-type-bar .session-icon.type-web svg { color: #22d3ee; }
+.session-icon.type-wsl svg { color: #9aa4b2; }
+.kube-dialog > .session-type-bar { margin-top: -14px; }
+.quick-connect-footer .primary-button:disabled { opacity: .5; }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FolderOpen, LoaderCircle, X } from "lucide-react";
 import { Modal } from "./Modal";
@@ -12,6 +12,7 @@ type Props = {
   readonly folders: readonly string[];
   /** Kubeconfig files that already have a session. */
   readonly added: readonly string[];
+  readonly typeBar?: ReactNode;
   readonly onSave: (drafts: KubeDraft[], open: boolean) => Promise<void>;
   readonly onClose: () => void;
 };
@@ -19,7 +20,7 @@ type Props = {
 const fileName = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 
 /** Adds one session per chosen kubeconfig, or edits a single one. */
-export function KubeSessionDialog({ editing, folders, added, onSave, onClose }: Props) {
+export function KubeSessionDialog({ editing, folders, added, typeBar, onSave, onClose }: Props) {
   const [files, setFiles] = useState<KubeFile[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(editing ? [editing.path] : []));
   const [name, setName] = useState(editing?.name ?? "");
@@ -82,11 +83,10 @@ export function KubeSessionDialog({ editing, folders, added, onSave, onClose }: 
 
   return <Modal label="Kubernetes session" onClose={onClose}>
     <form className="quick-connect quick-connect-form kube-dialog" onSubmit={submit}>
-      <div className="session-editor-heading">
-        <div><span className="eyebrow">KUBERNETES SESSION</span><h2>{editing ? "Edit Kubernetes session" : "Add a kubeconfig"}</h2>
-          <p>Opens a terminal where kubectl already uses this cluster, with Tab completion. Your kubeconfig file is never changed.</p></div>
-        <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X size={17} /></button>
-      </div>
+      <div className="quick-connect-heading"><h2>{editing ? "Edit Kubernetes session" : "New session"}</h2>
+        <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X size={17} /></button></div>
+      {typeBar}
+      <p className="kube-note">Opens a terminal where kubectl already uses this cluster, with Tab completion. Your kubeconfig file is never changed.</p>
       <fieldset className="kube-files">
         <legend>{editing ? "Kubeconfig file" : "Kubeconfig files"}</legend>
         {files === null && <p className="kube-note"><LoaderCircle className="spin" size={14} /> Looking in the .kube folder…</p>}

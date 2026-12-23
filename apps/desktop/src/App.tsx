@@ -155,6 +155,9 @@ import { WebSessionDialog } from "./WebSessionDialog";
 import { KubeSessionDialog, type KubeDraft } from "./KubeSessionDialog";
 import { KubeSwitcher } from "./KubeSwitcher";
 import { SessionTypeIcon } from "./SessionTypeIcon";
+import { SessionTypeBar, type NewSessionType } from "./SessionTypeBar";
+import { WslSessionDialog, type WslDraft } from "./WslSessionDialog";
+import { wslDetails, wslEnvironment } from "./wsl-session";
 import { CTRL_ALT_DEL, isFingerprint, isSwitch, parseHostMap, rejectedCertificate, remoteDesktopScale, shortFingerprint, withHost, type RemoteCursor } from "./remote-desktop-session";
 import { kubeconfigOfTab, kubeDetails, kubeEnvironment, otherVariables } from "./kube-session";
 import { DETACH_STORAGE_PREFIX, detachKey, type DetachedInfo } from "./detached-info";
@@ -388,7 +391,7 @@ type LocalShellChoice = Exclude<LocalShell, "default">;
 
 type LocalTerminalTarget =
   | { type: "default"; shell?: LocalShell; cwd?: string; environment?: Array<[string, string]>; startupCommand?: string }
-  | { type: "wsl"; distribution: string; cwd?: string; environment?: Array<[string, string]>; startupCommand?: string };
+  | { type: "wsl"; distribution: string; username?: string; cwd?: string; environment?: Array<[string, string]>; startupCommand?: string };
 
 function localShellLabel(target: LocalTerminalTarget | undefined): string | null {
   if (target?.type === "wsl") return "WSL";
@@ -1798,7 +1801,7 @@ function App() {
   type TreeMenu = { kind: "folder"; path: string; x: number; y: number } | { kind: "session"; id: string; x: number; y: number } | { kind: "root"; x: number; y: number };
   const [treeMenu, setTreeMenu] = useState<TreeMenu | null>(null);
   const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number; inTerminal?: boolean } | null>(null);
-  const [quickConnectBrowser, setQuickConnectBrowser] = useState(false);
+  const [quickConnectType, setQuickConnectType] = useState<NewSessionType>("ssh");
   const { bookmarks: webBookmarks, save: saveWebBookmarks } = useWebBookmarks();
   const [editingWeb, setEditingWeb] = useState<WebBookmark | null>(null);
   const [detachedTabs, setDetachedTabs] = useState<string[]>([]);
@@ -2066,7 +2069,7 @@ function App() {
       localTarget: target,
       savedId,
       // A cluster's name says more than the shell's own title.
-      pinnedLabel: Boolean(kubeconfigOfTab(target.environment)) || undefined,
+      pinnedLabel: Boolean(kubeconfigOfTab(target.environment) || (target.type === "wsl" && savedId)) || undefined,
     });
     setTerminalTabs((current) => [...current, terminal]);
     setConnectionError(null);
@@ -3294,7 +3297,7 @@ function App() {
       });
       setTerminalTabs((current) => [...current, terminal]);
       showTerminalTab(terminal.id);
-      setQuickConnectOpen(false);
+      setQuickConnectOpen(false); setQuickConnectType("ssh");
       if (typedSecret && origin?.savedId && request.auth.method === "keyboardInteractivePrompt") {
         const secret: string = typedSecret;
         typedSecret = null;
@@ -3378,7 +3381,7 @@ function App() {
       });
       setTerminalTabs((current) => [...current, terminal]);
       showTerminalTab(terminal.id);
-      setQuickConnectOpen(false);
+      setQuickConnectOpen(false); setQuickConnectType("ssh");
       setSessionNotice("Connected over Telnet. This connection is unencrypted.");
       if (offerSave) {
         const suggestedName = `Telnet · ${response.host}`;
@@ -3417,7 +3420,7 @@ function App() {
       });
       setTerminalTabs((current) => [...current, terminal]);
       showTerminalTab(terminal.id);
-      setQuickConnectOpen(false);
+      setQuickConnectOpen(false); setQuickConnectType("ssh");
       setSessionNotice(`Connected to ${response.device}. Serial traffic is not encrypted by MobaRust.`);
       if (offerSave) {
         const suggestedName = `${response.device} · ${request.baudRate}`;
@@ -3453,7 +3456,7 @@ function App() {
     });
     setTerminalTabs((current) => [...current, terminal]);
     showTerminalTab(terminal.id);
-    setQuickConnectOpen(false);
+    setQuickConnectOpen(false); setQuickConnectType("ssh");
     setSessionNotice(`${request.protocol.toUpperCase()} session queued. The native helper will report its actual connection state.`);
     if (offerSave && IS_TAURI) {
       const suggestedName = `${request.username ? `${request.username}@` : ""}${request.host}`;
@@ -3574,10 +3577,11 @@ function App() {
   }, [refreshSavedSessions]);
 
   const openSavedLocalSession = useCallback(async (session: SavedSession) => {
+    const wsl = wslDetails(session);
     const startupCommand = session.startup_command?.trim();
     const macroAtApproval = macroRunRef.current;
     const stillAllowed = () => !macroAtApproval || (!macroCancelRef.current && macroRunRef.current === macroAtApproval);
-    if (!startupPreapproved(session.id, startupCommand) && !await confirmSessionStartup(startupCommand, "the new local shell", stillAllowed)) return;
+    if (!startupPreapproved(session.id, startupCommand) && !await confirmSessionStartup(startupCommand, wsl ? `${wsl.distribution} (WSL) as ${wsl.username || "its default user"}` : "the new local shell", stillAllowed)) return;
     if (!stillAllowed()) return;
     let environment = session.environment;
     const kube = kubeDetails(session);
@@ -3592,6 +3596,16 @@ function App() {
     }
     recordAudit("sessionOpened", "LOCAL", session.id);
     touchSavedSession(session.id);
+    if (wsl) {
+      startNewTerminal({
+        type: "wsl",
+        distribution: wsl.distribution,
+        username: wsl.username || undefined,
+        cwd: session.startup_directory?.trim() || "~",
+        startupCommand: startupCommand || undefined,
+      }, session.name, session.id);
+      return;
+    }
     startNewTerminal({
       type: "default",
       cwd: session.startup_directory?.trim() ? session.startup_directory : undefined,
@@ -3601,18 +3615,27 @@ function App() {
   }, [recordAudit, startNewTerminal, touchSavedSession]);
 
   const [kubeDialog, setKubeDialog] = useState<"new" | SavedSession | null>(null);
+  const [wslDialog, setWslDialog] = useState<"new" | SavedSession | null>(null);
+  /** Opens the new-session window on one type; the row of icons moves between them. */
+  const openNewSession = (type: NewSessionType) => {
+    const inQuickConnect = type !== "kubernetes" && type !== "wsl";
+    setConnectionError(null);
+    setQuickConnectType(inQuickConnect ? type : "ssh");
+    setQuickConnectOpen(inQuickConnect);
+    setKubeDialog(type === "kubernetes" ? "new" : null);
+    setWslDialog(type === "wsl" ? "new" : null);
+    if (!inQuickConnect) setQuickConnectHost("");
+  };
   const editSavedSession = useCallback((session: SavedSession) => {
     if (kubeDetails(session)) setKubeDialog(session);
+    else if (wslDetails(session)) setWslDialog(session);
     else setEditingSession(session);
   }, []);
   const saveKubeSessions = async (drafts: KubeDraft[], open: boolean) => {
     const original = kubeDialog === "new" ? null : kubeDialog;
     const saved: SavedSession[] = [];
     for (const draft of drafts) {
-      const base = original ?? {
-        id: crypto.randomUUID(), protocol: "LOCAL", hostname: "localhost", port: 0, username: null, auth: { kind: "none" },
-        jump_hosts: [], tags: [], favorite: false, startup_directory: null, startup_command: null, notes: null,
-      };
+      const base = original ?? newLocalSession();
       const session = { ...base, name: draft.name, folder: draft.folder || null, environment: kubeEnvironment(draft, original?.environment) };
       saved.push(await invoke<SavedSession>("session_save", original ? { session, original } : { session }));
     }
@@ -3620,6 +3643,19 @@ function App() {
     refreshSavedSessions();
     if (open && saved[0]) void openSavedLocalSession(saved[0]);
     else setSessionNotice(saved.length === 1 ? `Saved ${saved[0].name}.` : `Added ${saved.length} Kubernetes sessions.`);
+  };
+
+  const saveWslSession = async (draft: WslDraft, open: boolean) => {
+    const original = wslDialog === "new" ? null : wslDialog;
+    const session = {
+      ...(original ?? newLocalSession()), name: draft.name, folder: draft.folder || null,
+      startup_directory: draft.startDirectory || null, environment: wslEnvironment(draft),
+    };
+    const saved = await invoke<SavedSession>("session_save", original ? { session, original } : { session });
+    setWslDialog(null);
+    refreshSavedSessions();
+    if (open) void openSavedLocalSession(saved);
+    else setSessionNotice(`Saved ${saved.name}.`);
   };
 
   const saveEditedSession = useCallback(async (original: SavedSession, session: SavedSession, accent: SessionAccent, runWithoutAsking: boolean) => {
@@ -5604,7 +5640,7 @@ function App() {
         <button type="button" className={`ribbon-item ribbon-sidebar-toggle ${sidebarOpen ? "open" : "closed"}`} onClick={() => setSidebarOpen((open) => !open)} aria-pressed={sidebarOpen} title={sidebarOpen ? "Hide the sessions panel" : "Show the sessions panel"}><span className="ribbon-sidebar-icon">{sidebarOpen ? <PanelLeftClose size={20} /> : <PanelLeftOpen size={20} />}</span><span>Sessions</span></button>
         <button type="button" className="ribbon-item" onClick={() => setQuickConnectOpen(true)}><Network size={20} /><span>New session</span></button>
         <button type="button" className="ribbon-item" onClick={() => startNewTerminal()}><TerminalIcon size={20} /><span>Terminal</span></button>
-        {IS_TAURI && <button type="button" className="ribbon-item" onClick={() => { setQuickConnectBrowser(true); setQuickConnectOpen(true); }} title="Save a web page and open it in a browser window"><Globe size={20} /><span>Browser</span></button>}
+        {IS_TAURI && <button type="button" className="ribbon-item" onClick={() => openNewSession("web")} title="Save a web page and open it in a browser window"><Globe size={20} /><span>Browser</span></button>}
         <button type="button" className="ribbon-item" onClick={() => openSplit("right")}><PanelRight size={20} /><span>Split</span></button>
         <button type="button" className="ribbon-item" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={20} /><span>MultiExec</span></button>
         <button type="button" className="ribbon-item" onClick={() => setActiveView("tunnels")}><ExternalLink size={20} /><span>Tunneling</span></button>
@@ -5661,7 +5697,7 @@ function App() {
             {!sessionListError && filteredSessions.length === 0 && (search || favoritesOnly || recentOnly) && <div className="empty-search">No matching sessions
               {search.trim() && !favoritesOnly && !recentOnly && <button type="button" className="outline-button" onClick={() => { setQuickConnectHost(search.trim()); setQuickConnectOpen(true); }}><Plus size={13} /> Create session for “{search.trim()}”</button>}
             </div>}
-            {IS_TAURI && sessionsLoadedRef.current && !sessionListError && savedSessions.every((session) => session.protocol === "LOCAL" && !kubeDetails(session)) && !search && !favoritesOnly && !recentOnly && <div className="first-run">
+            {IS_TAURI && sessionsLoadedRef.current && !sessionListError && savedSessions.every((session) => session.protocol === "LOCAL" && !kubeDetails(session) && !wslDetails(session)) && !search && !favoritesOnly && !recentOnly && <div className="first-run">
               <strong>Add your servers</strong>
               <p>Bring the sessions you already have, or connect to one now.</p>
               <button type="button" className="primary-button" onClick={() => setMobaXtermImportOpen(true)}>Import from MobaXterm</button>
@@ -5821,19 +5857,24 @@ function App() {
         { label: "Rename tab", hint: formatShortcut("Mod+Shift+R"), icon: TerminalIcon, run: () => window.setTimeout(() => void renameTerminal(selectedTerminalId)) },
         { label: "Close tab", hint: formatShortcut(settings.keyboard.closeTab), icon: X, run: () => closeTerminal(selectedTerminalId) },
         { label: "Reopen closed tab", hint: formatShortcut("Mod+Shift+T"), icon: RefreshCw, run: reopenClosedTerminal },
-        ...(IS_TAURI ? [{ label: "Add a Kubernetes session", hint: "kubeconfig", icon: ShipWheel, run: () => setKubeDialog("new") }] : []),
+        ...(IS_TAURI ? [{ label: "Add a Kubernetes session", hint: "kubeconfig", icon: ShipWheel, run: () => openNewSession("kubernetes") }] : []),
         { label: "Broadcast input", hint: formatShortcut("Mod+Shift+D"), icon: Radio, run: () => { stopBroadcast(); setBroadcastOpen(true); } },
-      ]} sessions={savedSessions.map((session) => ({ label: session.name, hint: kubeDetails(session) ? "Kubernetes" : session.protocol, icon: kubeDetails(session) ? ShipWheel : session.protocol === "LOCAL" ? TerminalIcon : Server, run: () => void connectSavedSession(session, true) }))} onClose={() => setPaletteOpen(false)} onNewTerminal={() => startNewTerminal()} onNewShell={startExplicitShell} onNewWslTerminal={openWslTerminalPicker} onQuickConnect={() => { setQuickConnectOpen(true); setPaletteOpen(false); }} onOpenFiles={openSftpView} onOpenSettings={() => { openSettings(); setPaletteOpen(false); }} onOpenCredentials={() => { setCredentialsOpen(true); setPaletteOpen(false); }} onOpenSnippets={() => { setSnippetsOpen(true); setPaletteOpen(false); }} onOpenMacros={() => { setMacrosOpen(true); setPaletteOpen(false); }} onOpenAudit={() => { setActiveView("audit"); setPaletteOpen(false); }} onToggleSidebar={() => { setSidebarOpen((open) => !open); setPaletteOpen(false); }} onFocusPane={focusPane} onSaveTerminalOutput={() => void saveTerminalOutput()} />}
+      ]} sessions={savedSessions.map((session) => ({ label: session.name, hint: kubeDetails(session) ? "Kubernetes" : wslDetails(session) ? "WSL" : session.protocol, icon: kubeDetails(session) ? ShipWheel : session.protocol === "LOCAL" ? TerminalIcon : Server, run: () => void connectSavedSession(session, true) }))} onClose={() => setPaletteOpen(false)} onNewTerminal={() => startNewTerminal()} onNewShell={startExplicitShell} onNewWslTerminal={openWslTerminalPicker} onQuickConnect={() => { setQuickConnectOpen(true); setPaletteOpen(false); }} onOpenFiles={openSftpView} onOpenSettings={() => { openSettings(); setPaletteOpen(false); }} onOpenCredentials={() => { setCredentialsOpen(true); setPaletteOpen(false); }} onOpenSnippets={() => { setSnippetsOpen(true); setPaletteOpen(false); }} onOpenMacros={() => { setMacrosOpen(true); setPaletteOpen(false); }} onOpenAudit={() => { setActiveView("audit"); setPaletteOpen(false); }} onToggleSidebar={() => { setSidebarOpen((open) => !open); setPaletteOpen(false); }} onFocusPane={focusPane} onSaveTerminalOutput={() => void saveTerminalOutput()} />}
       {toolsTab && <ToolsModal initialTab={toolsTab} onClose={() => setToolsTab(null)} onConnectHost={(host) => { setQuickConnectHost(host); setQuickConnectOpen(true); }} onOpenDiagnostics={() => setActiveView("diagnostics")} />}
       {helpOpen && <HelpModal keyboard={settings.keyboard} onClose={() => setHelpOpen(false)} />}
       {editingWeb && <WebSessionDialog bookmark={editingWeb} folders={[...new Set([...savedSessions.map((item) => item.folder).filter(Boolean), ...webBookmarks.map((item) => item.folder ?? "")].filter(Boolean))] as string[]} onSave={(next) => { saveWebBookmarks(webBookmarks.map((item) => item.id === next.id ? next : item)); setEditingWeb(null); }} onClose={() => setEditingWeb(null)} />}
-      {quickConnectOpen && <QuickConnectDialog initialHost={quickConnectHost} error={connectionError} allowBrowser={IS_TAURI} onKubernetes={() => { setQuickConnectOpen(false); setQuickConnectBrowser(false); setQuickConnectHost(""); setConnectionError(null); setKubeDialog("new"); }} startOnBrowser={quickConnectBrowser} onOpenWeb={(url, title) => { openWebTab(url, title); setQuickConnectOpen(false); setQuickConnectBrowser(false); }} onClose={() => { setQuickConnectOpen(false); setQuickConnectBrowser(false); setQuickConnectHost(""); setConnectionError(null); }} onConnectSsh={connectNewSsh} onConnectTelnet={connectTelnet} onConnectSerial={connectSerial} onConnectRemoteDesktop={connectRemoteDesktop} />}
+      {quickConnectOpen && <QuickConnectDialog initialHost={quickConnectHost} error={connectionError} allowBrowser={IS_TAURI} startType={quickConnectType} onSwitchType={openNewSession} onOpenWeb={(url, title) => { openWebTab(url, title); setQuickConnectOpen(false); setQuickConnectType("ssh"); }} onClose={() => { setQuickConnectOpen(false); setQuickConnectType("ssh"); setQuickConnectHost(""); setConnectionError(null); }} onConnectSsh={connectNewSsh} onConnectTelnet={connectTelnet} onConnectSerial={connectSerial} onConnectRemoteDesktop={connectRemoteDesktop} />}
       {tunnelDraft && <TunnelDialog kind={tunnelDraft.kind} onClose={() => setTunnelDraft(null)} onStart={startTunnel} />}
       {wslTerminalOpen && <WslTerminalDialog onClose={() => setWslTerminalOpen(false)} onSelect={startWslTerminal} />}
+      {wslDialog && (() => {
+        const editing = wslDialog === "new" ? null : wslDialog;
+        const details = editing && wslDetails(editing);
+        return <WslSessionDialog editing={editing && details ? { ...details, name: editing.name, folder: editing.folder ?? "", startDirectory: editing.startup_directory ?? "" } : undefined} folders={[...new Set(savedSessions.flatMap((item) => item.folder ? [item.folder] : []))]} typeBar={editing ? undefined : <SessionTypeBar value="wsl" desktop={IS_TAURI} onChange={openNewSession} />} onSave={saveWslSession} onClose={() => setWslDialog(null)} />;
+      })()}
       {kubeDialog && (() => {
         const editing = kubeDialog === "new" ? null : kubeDialog;
         const details = editing && kubeDetails(editing);
-        return <KubeSessionDialog editing={editing && details ? { ...details, name: editing.name, folder: editing.folder ?? "" } : undefined} folders={[...new Set(savedSessions.flatMap((item) => item.folder ? [item.folder] : []))]} added={savedSessions.flatMap((item) => kubeDetails(item)?.path ?? [])} onSave={saveKubeSessions} onClose={() => setKubeDialog(null)} />;
+        return <KubeSessionDialog editing={editing && details ? { ...details, name: editing.name, folder: editing.folder ?? "" } : undefined} folders={[...new Set(savedSessions.flatMap((item) => item.folder ? [item.folder] : []))]} typeBar={editing ? undefined : <SessionTypeBar value="kubernetes" desktop={IS_TAURI} onChange={openNewSession} />} added={savedSessions.flatMap((item) => kubeDetails(item)?.path ?? [])} onSave={saveKubeSessions} onClose={() => setKubeDialog(null)} />;
       })()}
       {editingSession && <SessionEditor session={editingSession} savedAccent={sessionAccents.get(editingSession.id) ?? "default"} savedRunWithoutAsking={startupPreapproved(editingSession.id, editingSession.startup_command)} onClose={() => setEditingSession(null)} onSave={saveEditedSession} onDuplicate={duplicateSavedSession} />}
       {exportOpen && <ExportSessionsDialog onCancel={() => setExportOpen(false)} onExport={(choice) => void runExport(choice)} />}
@@ -6061,10 +6102,21 @@ function requestFromSavedSession(session: SavedSession, catalog: SavedSession[],
   };
 }
 
+function newLocalSession() {
+  return {
+    id: crypto.randomUUID(), protocol: "LOCAL", hostname: "localhost", port: 0, username: null, auth: { kind: "none" },
+    jump_hosts: [], tags: [], favorite: false, startup_directory: null, startup_command: null, notes: null,
+  };
+}
+
 function toSessionListItem(session: SavedSession): SessionListItem {
   const kube = kubeDetails(session);
   if (kube) {
     return { id: session.id, name: session.name, detail: `${kube.context} · ${kube.namespace || "default"}`, type: "K8S", folder: session.folder ?? "Unfiled", active: false, favorite: session.favorite, tags: session.tags, lastUsedAt: session.last_used_at };
+  }
+  const wsl = wslDetails(session);
+  if (wsl) {
+    return { id: session.id, name: session.name, detail: wsl.username ? `${wsl.username} · ${wsl.distribution}` : wsl.distribution, type: "WSL", folder: session.folder ?? "Unfiled", active: false, favorite: session.favorite, tags: session.tags, lastUsedAt: session.last_used_at };
   }
   if (session.protocol === "LOCAL") {
     return { id: session.id, name: session.name, detail: "Local shell · localhost", type: "LOCAL", folder: session.folder ?? "Local terminals", active: true, favorite: session.favorite, tags: session.tags, lastUsedAt: session.last_used_at };
@@ -8016,15 +8068,17 @@ function splitHostQuery(query: string): { username: string; host: string } {
   return at > 0 ? { username: query.slice(0, at), host: query.slice(at + 1) } : { username: "", host: query };
 }
 
-function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, startOnBrowser = false, onKubernetes, onOpenWeb, onClose, onConnectSsh, onConnectTelnet, onConnectSerial, onConnectRemoteDesktop }: { initialHost?: string; error: string | null; allowBrowser?: boolean; startOnBrowser?: boolean; onKubernetes?: () => void; onOpenWeb?: (url: string, title: string) => void; onClose: () => void; onConnectSsh: (request: SshConnectRequest) => void; onConnectTelnet: (request: TelnetConnectRequest) => void; onConnectSerial: (request: SerialConnectRequest) => void; onConnectRemoteDesktop: (request: RemoteDesktopConnectRequest) => void }) {
+const DEFAULT_PORTS: Readonly<Partial<Record<NewSessionType, string>>> = { ssh: "22", telnet: "23", rdp: "3389", vnc: "5900" };
+
+function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, startType, onSwitchType, onOpenWeb, onClose, onConnectSsh, onConnectTelnet, onConnectSerial, onConnectRemoteDesktop }: { initialHost?: string; error: string | null; allowBrowser?: boolean; startType: NewSessionType; onSwitchType: (type: NewSessionType) => void; onOpenWeb?: (url: string, title: string) => void; onClose: () => void; onConnectSsh: (request: SshConnectRequest) => void; onConnectTelnet: (request: TelnetConnectRequest) => void; onConnectSerial: (request: SerialConnectRequest) => void; onConnectRemoteDesktop: (request: RemoteDesktopConnectRequest) => void }) {
   const hostInput = useRef<HTMLInputElement>(null);
   const [uri, setUri] = useState("");
   const [uriError, setUriError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [host, setHost] = useState(() => splitHostQuery(initialHost.trim()).host);
-  const [port, setPort] = useState("22");
+  const [port, setPort] = useState(DEFAULT_PORTS[startType] ?? "22");
   const [username, setUsername] = useState(() => splitHostQuery(initialHost.trim()).username);
-  const [protocol, setProtocol] = useState<"ssh" | "telnet" | "serial" | "web" | DesktopProtocol>(startOnBrowser && allowBrowser ? "web" : "ssh");
+  const [protocol, setProtocol] = useState<Exclude<NewSessionType, "kubernetes" | "wsl">>(startType === "kubernetes" || startType === "wsl" ? "ssh" : startType);
   const [webUrl, setWebUrl] = useState("");
   const [webName, setWebName] = useState("");
   const [webSave, setWebSave] = useState(true);
@@ -8109,6 +8163,14 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
     } finally {
       setSerialDevicesLoading(false);
     }
+  };
+
+  const chooseType = (type: NewSessionType) => {
+    if (type === "kubernetes" || type === "wsl") { onSwitchType(type); return; }
+    setProtocol(type);
+    setAllowInsecureVnc(false);
+    setPort(DEFAULT_PORTS[type] ?? "0");
+    setValidationError(null);
   };
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -8222,15 +8284,16 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
   };
 
   return (
-    <Modal label="Quick connect" onClose={onClose}>
+    <Modal label="New session" onClose={onClose}>
       <form className="quick-connect quick-connect-form" onSubmit={submit}>
         <div className="quick-connect-heading">
-          <h2>Quick connect</h2>
-          <button type="button" className="icon-button" aria-label="Close quick connect" onClick={onClose}>
+          <h2>New session</h2>
+          <button type="button" className="icon-button" aria-label="Close new session" onClick={onClose}>
             <X size={17} />
           </button>
         </div>
 
+        <SessionTypeBar value={protocol} desktop={allowBrowser} onChange={chooseType} />
         <div className="quick-connect-form-body">
           {protocol !== "web" && <div className="quick-connect-uri">
             <label htmlFor="quick-connect-uri-input">SSH shorthand or connection URI <span className="optional">optional</span></label>
@@ -8250,29 +8313,6 @@ function QuickConnectDialog({ initialHost = "", error, allowBrowser = false, sta
           </div>}
 
           <div className="quick-connect-grid">
-            <label className="quick-connect-wide">
-              Protocol
-              <select
-                value={protocol}
-                onChange={(event) => {
-                  if (event.target.value === "kubernetes") { onKubernetes?.(); return; }
-                  const next = event.target.value as "ssh" | "telnet" | "serial" | "web" | DesktopProtocol;
-                  setProtocol(next);
-                  setAllowInsecureVnc(false);
-                  setPort(next === "ssh" ? "22" : next === "telnet" ? "23" : next === "rdp" ? "3389" : next === "vnc" ? "5900" : "0");
-                  setValidationError(null);
-                }}
-              >
-                <option value="ssh">SSH</option>
-                <option value="telnet">Telnet · unencrypted</option>
-                <option value="rdp">RDP · experimental</option>
-                <option value="vnc">VNC · experimental</option>
-                <option value="serial">Serial device</option>
-                {allowBrowser && <option value="web">Browser · saved web page</option>}
-                {allowBrowser && <option value="kubernetes">Kubernetes · kubeconfig</option>}
-              </select>
-            </label>
-
             {protocol === "web" ? (
               <>
                 <label className="quick-connect-wide">

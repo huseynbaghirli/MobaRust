@@ -7,8 +7,9 @@ import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTre
 assert.equal(clampSidebarWidth(50), 200);
 assert.equal(clampSidebarWidth(9999), 480);
 assert.equal(clampSidebarWidth(Number.NaN), 260);
-assert.equal(clampSftpDockWidth(1), 24);
-assert.equal(clampSftpDockWidth(100), 48);
+assert.equal(clampSftpDockWidth(1), 7);
+assert.equal(clampSftpDockWidth(100), 65);
+assert.equal(clampSftpDockWidth(12.34), 12.3);
 assert.equal(clampSftpDockWidth(Number.NaN), 34);
 assert.deepEqual(terminalAppearanceFromPrefs("menlo", "highContrast"), { font: "menlo", palette: "highContrast" });
 assert.deepEqual(terminalAppearanceFromPrefs("constructor", "obsolete"), { font: "default", palette: "follow" });

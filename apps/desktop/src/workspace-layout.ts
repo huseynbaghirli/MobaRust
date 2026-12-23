@@ -46,12 +46,12 @@ export function clampSidebarWidth(width: number): number {
   return Number.isFinite(width) ? Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, Math.round(width))) : 260;
 }
 
-export const SFTP_DOCK_MIN = 24;
-export const SFTP_DOCK_MAX = 48;
+export const SFTP_DOCK_MIN = 7;
+export const SFTP_DOCK_MAX = 65;
 export const SFTP_DOCK_DEFAULT = 34;
 export function clampSftpDockWidth(percent: number): number {
   return Number.isFinite(percent)
-    ? Math.min(SFTP_DOCK_MAX, Math.max(SFTP_DOCK_MIN, Math.round(percent)))
+    ? Math.min(SFTP_DOCK_MAX, Math.max(SFTP_DOCK_MIN, Math.round(percent * 10) / 10))
     : SFTP_DOCK_DEFAULT;
 }
 
