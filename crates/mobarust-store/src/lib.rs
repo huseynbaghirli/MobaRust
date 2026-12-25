@@ -13,14 +13,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mobarust_core::{
     AppSettings, AuditEvent, AuditEventKind, AuthMethod, MAX_SERVER_ALIVE_INTERVAL_SECONDS,
-    MAX_SSH_JUMP_HOSTS, MacroRecord, Protocol, SessionId, SessionRecord, SnippetRecord,
+    MAX_SSH_JUMP_HOSTS, MacroRecord, Protocol, Proxy, SessionId, SessionOptions, SessionRecord,
+    SnippetRecord, SshOptions, split_simple_command,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod import;
 mod mobaxterm;
+pub use import::{ImportFile, read_import_path};
 pub use mobaxterm::{
     ImportAction, ImportDecision, MobaXtermCandidate, MobaXtermPreview, decode_mobaxterm_bytes,
     parse_mobaxterm_sessions, use_agent_for_missing_keys,
@@ -288,6 +291,15 @@ fn is_network_path(value: &str) -> bool {
             .any(|prefix| path.starts_with(prefix))
 }
 
+fn key_in_home(key_ref: &str) -> bool {
+    key_ref
+        .strip_prefix("~/")
+        .zip(std::env::home_dir())
+        .is_some_and(|(relative, home)| home.join(relative).is_file())
+}
+
+const NETWORK_FILE: &str = "it uses a file on another computer";
+
 fn auth_paths_and_credential(auth: &AuthMethod) -> (Option<&str>, bool) {
     match auth {
         AuthMethod::PrivateKey {
@@ -299,6 +311,36 @@ fn auth_paths_and_credential(auth: &AuthMethod) -> (Option<&str>, bool) {
     }
 }
 
+fn uses_another_computer(session: &SessionRecord) -> bool {
+    let paths = [
+        auth_paths_and_credential(&session.auth).0,
+        session.known_hosts_path.as_deref(),
+        session
+            .serial_profile
+            .as_ref()
+            .map(|profile| profile.device.as_str()),
+    ]
+    .into_iter()
+    .chain(session.jump_host_profiles.iter().flat_map(|hop| {
+        [
+            auth_paths_and_credential(&hop.auth).0,
+            hop.known_hosts_path.as_deref(),
+        ]
+    }))
+    .flatten();
+    // On an SSH session these describe the server, not this computer.
+    let local = session.protocol == Protocol::Local;
+    let local_paths = session
+        .environment
+        .iter()
+        .map(|(_, value)| value)
+        .chain(&session.startup_directory)
+        .filter(|_| local)
+        // KUBECONFIG can hold a list.
+        .flat_map(|value| value.split(';'));
+    paths.chain(local_paths).any(is_network_path)
+}
+
 /// Makes a session from a file safe to open, or refuses it. An exported file
 /// may come from someone else, and opening a session asks about its startup
 /// command only.
@@ -307,35 +349,10 @@ fn restrict_imported_session(
 ) -> Result<(SessionRecord, Vec<&'static str>), &'static str> {
     let mut removed = Vec::new();
     let mut restricted = session;
-    let paths = [
-        auth_paths_and_credential(&restricted.auth).0,
-        restricted.known_hosts_path.as_deref(),
-        restricted
-            .serial_profile
-            .as_ref()
-            .map(|profile| profile.device.as_str()),
-    ]
-    .into_iter()
-    .chain(restricted.jump_host_profiles.iter().flat_map(|hop| {
-        [
-            auth_paths_and_credential(&hop.auth).0,
-            hop.known_hosts_path.as_deref(),
-        ]
-    }))
-    .flatten();
-    // On an SSH session these describe the server, not this computer.
-    let local = restricted.protocol == Protocol::Local;
-    let local_paths = restricted
-        .environment
-        .iter()
-        .map(|(_, value)| value)
-        .chain(&restricted.startup_directory)
-        .filter(|_| local)
-        // KUBECONFIG can hold a list.
-        .flat_map(|value| value.split(';'));
-    if paths.chain(local_paths).any(is_network_path) {
-        return Err("it uses a file on another computer");
+    if uses_another_computer(&restricted) {
+        return Err(NETWORK_FILE);
     }
+    let local = restricted.protocol == Protocol::Local;
     if local {
         let before = restricted.environment.len();
         restricted
@@ -357,6 +374,39 @@ fn restrict_imported_session(
         {
             removed.push("gateway");
         }
+    }
+    let ssh = &mut restricted.options.ssh;
+    match &mut ssh.proxy {
+        // It would start a program on this computer.
+        Some(Proxy::Command { .. }) => {
+            ssh.proxy = None;
+            removed.push("proxy command");
+        }
+        Some(Proxy::Socks5(server) | Proxy::Http(server)) => {
+            if server.credential_ref.take().is_some() {
+                removed.push("proxy password");
+            }
+        }
+        None => {}
+    }
+    if !ssh.old_algorithms.is_default() {
+        ssh.old_algorithms = Default::default();
+        removed.push("old algorithms");
+    }
+    if ssh.forwards.iter().any(|forward| forward.auto) {
+        for forward in &mut ssh.forwards {
+            forward.auto = false;
+        }
+        removed.push("automatic start of tunnels");
+    }
+    if auth_paths_and_credential(&restricted.auth).1
+        && let Some(ftp) = &mut restricted.options.ftp
+    {
+        // Signing in asks nothing when any known authority vouches for the
+        // server, so the password could reach whoever wrote the file.
+        ftp.trusted_certificate = None;
+        restricted.auth = AuthMethod::None;
+        removed.push("saved password");
     }
     let mut forget_trust = |auth: &AuthMethod,
                             fingerprint: &mut Option<String>,
@@ -822,7 +872,11 @@ impl SettingsStore {
     }
 
     pub fn reset(&mut self) -> Result<AppSettings, StoreError> {
-        self.save(AppSettings::default())
+        // The saved tunnels are the user's own work, not preferences.
+        self.save(AppSettings {
+            tunnels: self.settings.tunnels.clone(),
+            ..AppSettings::default()
+        })
     }
 
     /// Serializes only validated, non-secret preferences. Credentials and
@@ -857,12 +911,22 @@ impl SettingsStore {
         }
         file.settings.validate()?;
         let previous = self.settings.clone();
-        self.settings = file.settings.clone();
+        let mut settings = file.settings;
+        // A file from before there were tunnels must not remove them, and one
+        // from elsewhere must not open ports by itself.
+        if settings.tunnels.is_empty() {
+            settings.tunnels = previous.tunnels.clone();
+        } else {
+            for tunnel in &mut settings.tunnels {
+                tunnel.start_with_app = false;
+            }
+        }
+        self.settings = settings.clone();
         if let Err(error) = self.persist() {
             self.settings = previous;
             return Err(error);
         }
-        Ok(file.settings)
+        Ok(settings)
     }
 
     fn persist(&self) -> Result<(), StoreError> {
@@ -1261,7 +1325,7 @@ impl SessionStore {
                 .get("user")
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty());
-            let jump_hosts = options
+            let mut jump_hosts = options
                 .get("proxyjump")
                 .into_iter()
                 .flat_map(|value| value.split(','))
@@ -1272,6 +1336,22 @@ impl SessionStore {
             if jump_hosts.len() > MAX_SSH_JUMP_HOSTS {
                 skipped_hosts.push(format!("{alias} (too many ProxyJump hosts)"));
                 continue;
+            }
+            let mut proxy = None;
+            if let Some(command) = options
+                .get("proxycommand")
+                .filter(|command| !options.contains_key("proxyjump") && *command != "none")
+            {
+                match proxy_command(command, alias) {
+                    Some(ProxyCommand::Jump(jump)) => jump_hosts.push(jump),
+                    Some(ProxyCommand::Program(arguments)) => {
+                        proxy = Some(Proxy::Command { arguments });
+                    }
+                    None => {
+                        skipped_hosts.push(format!("{alias} (its ProxyCommand needs a shell)"));
+                        continue;
+                    }
+                }
             }
             let notes = options
                 .get("serveraliveinterval")
@@ -1309,6 +1389,13 @@ impl SessionStore {
                 serial_profile: None,
                 telnet_profile: None,
                 remote_desktop_profile: None,
+                options: SessionOptions {
+                    ssh: SshOptions {
+                        proxy,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
             };
             if let Err(error) = session.validate() {
                 skipped_hosts.push(format!("{alias} ({error})"));
@@ -1352,13 +1439,25 @@ impl SessionStore {
             )));
         }
         let mut preview = parse_mobaxterm_sessions(&decode_mobaxterm_bytes(bytes), &self.sessions);
-        let home = std::env::home_dir();
-        use_agent_for_missing_keys(&mut preview, |key_ref| {
-            key_ref
-                .strip_prefix("~/")
-                .zip(home.as_ref())
-                .is_some_and(|(relative, home)| home.join(relative).is_file())
-        });
+        use_agent_for_missing_keys(&mut preview, key_in_home);
+        Ok(preview)
+    }
+
+    /// Finds the sessions in files of other programs. Nothing is saved.
+    pub fn preview_import(&self, files: &[ImportFile]) -> Result<MobaXtermPreview, StoreError> {
+        self.check_available()?;
+        let mut preview = import::preview_import(files, &self.sessions);
+        let (candidates, refused): (Vec<_>, Vec<_>) = preview
+            .candidates
+            .into_iter()
+            .partition(|candidate| !uses_another_computer(&candidate.session));
+        preview.candidates = candidates;
+        preview.skipped.extend(
+            refused
+                .iter()
+                .map(|candidate| format!("{}: {NETWORK_FILE}", candidate.session.name)),
+        );
+        use_agent_for_missing_keys(&mut preview, key_in_home);
         Ok(preview)
     }
 
@@ -1614,17 +1713,85 @@ fn parse_openssh_config(contents: &str) -> (Vec<OpenSshHostBlock>, Vec<String>) 
             }
         } else if matches!(
             directive.as_str(),
-            "hostname" | "user" | "port" | "identityfile" | "proxyjump" | "serveraliveinterval"
+            "hostname"
+                | "user"
+                | "port"
+                | "identityfile"
+                | "proxyjump"
+                | "proxycommand"
+                | "serveraliveinterval"
         ) {
-            current
-                .options
-                .push((directive, strip_quotes(value).to_owned()));
+            // The quotes in a command belong to its words.
+            let value = if directive == "proxycommand" {
+                value
+            } else {
+                strip_quotes(value)
+            };
+            current.options.push((directive, value.to_owned()));
         } else if seen_unsupported.insert(directive.clone()) {
             unsupported.push(directive);
         }
     }
     blocks.push(current);
     (blocks, unsupported)
+}
+
+enum ProxyCommand {
+    /// The same as a `ProxyJump` entry.
+    Jump(String),
+    Program(Vec<String>),
+}
+
+/// `None` for a command that only a shell can run.
+fn proxy_command(command: &str, alias: &str) -> Option<ProxyCommand> {
+    let mut arguments = split_simple_command(command)?;
+    if let Some(jump) = ssh_forwarding_jump(&arguments) {
+        return Some(ProxyCommand::Jump(jump));
+    }
+    for argument in &mut arguments {
+        // `%n` is the alias, which a connection does not know any more.
+        *argument = argument.replace("%n", &alias.replace('%', "%%"));
+    }
+    Some(ProxyCommand::Program(arguments))
+}
+
+/// `ssh -W %h:%p jump`, the way to jump before `ProxyJump` existed. An option
+/// that would be lost, such as `-i`, keeps the command as it is.
+fn ssh_forwarding_jump(arguments: &[String]) -> Option<String> {
+    let (program, rest) = arguments.split_first()?;
+    let program = program.rsplit(['/', '\\']).next()?;
+    if program != "ssh" && !program.eq_ignore_ascii_case("ssh.exe") {
+        return None;
+    }
+    let (mut target, mut user, mut port, mut forwards) = (None, None, None, false);
+    let mut rest = rest.iter().map(String::as_str);
+    while let Some(argument) = rest.next() {
+        let mut value = |flag: &str| match argument.strip_prefix(flag) {
+            Some("") => rest.next(),
+            attached => attached,
+        };
+        match argument {
+            "-q" | "-T" | "-a" | "-x" => {}
+            _ if argument.starts_with("-W") => {
+                if !matches!(value("-W")?, "%h:%p" | "[%h]:%p") {
+                    return None;
+                }
+                forwards = true;
+            }
+            _ if argument.starts_with("-l") => user = Some(value("-l")?.to_owned()),
+            _ if argument.starts_with("-p") => port = Some(value("-p")?.parse::<u16>().ok()?),
+            _ if argument.starts_with('-') || target.is_some() => return None,
+            _ => target = Some(argument.to_owned()),
+        }
+    }
+    let mut jump = target.filter(|target| forwards && !target.contains('%'))?;
+    if let Some(user) = user.filter(|_| !jump.contains('@')) {
+        jump = format!("{user}@{jump}");
+    }
+    if let Some(port) = port {
+        jump = format!("{jump}:{port}");
+    }
+    Some(jump)
 }
 
 fn strip_openssh_comment(line: &str) -> &str {
@@ -2077,6 +2244,7 @@ mod tests {
             serial_profile: None,
             telnet_profile: None,
             remote_desktop_profile: None,
+            options: Default::default(),
         }
     }
 
@@ -2783,7 +2951,11 @@ mod tests {
             (r#""\\evil\share\config""#, false),
         ] {
             local.environment = vec![("KUBECONFIG".into(), value.into())];
-            assert_eq!(restrict_imported_session(local.clone()).is_ok(), allowed, "{value}");
+            assert_eq!(
+                restrict_imported_session(local.clone()).is_ok(),
+                allowed,
+                "{value}"
+            );
         }
         let mut remote = remote_session();
         remote.startup_directory = Some("//srv/data".into());
@@ -2933,6 +3105,42 @@ mod tests {
             assert_eq!(fs::read(&target_path).unwrap(), original_bytes);
             assert_eq!(SettingsStore::open(&target_path).unwrap().get(), &settings);
         }
+    }
+
+    #[test]
+    fn saved_tunnels_survive_a_reset_and_older_files_and_wait_after_an_import() {
+        let folder = std::env::temp_dir().join(format!("mobarust-tunnels-{}", Uuid::new_v4()));
+        let tunnel: mobarust_core::SavedTunnel = serde_json::from_str(
+            r#"{"id":"8f14e45f-ceea-467a-9f6b-2a3f0c1d2e3f","session":"web","startWithApp":true,
+                "forward":{"kind":"local","bind_port":8080,"target_host":"db","target_port":5432}}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::open(folder.join("a.json")).unwrap();
+        let plain = store.export_json().unwrap();
+        assert!(
+            !plain.contains("tunnels"),
+            "older versions read files without tunnels"
+        );
+        store
+            .save(AppSettings {
+                tunnels: vec![tunnel.clone()],
+                ..AppSettings::default()
+            })
+            .unwrap();
+        assert_eq!(store.reset().unwrap().tunnels, [tunnel.clone()]);
+        assert_eq!(store.import_json(&plain).unwrap().tunnels, [tunnel.clone()]);
+
+        let mut other = SettingsStore::open(folder.join("b.json")).unwrap();
+        let imported = other.import_json(&store.export_json().unwrap()).unwrap();
+        assert!(!imported.tunnels[0].start_with_app);
+        assert_eq!(imported.tunnels[0].forward, tunnel.forward);
+
+        let twice = AppSettings {
+            tunnels: vec![tunnel.clone(), tunnel],
+            ..AppSettings::default()
+        };
+        assert!(store.save(twice).is_err());
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -3187,6 +3395,145 @@ mod tests {
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.imported[0].name, "valid");
         assert_eq!(SessionStore::open(store.path()).unwrap().list().len(), 1);
+    }
+
+    #[test]
+    fn proxy_commands_become_jump_hosts_or_programs_without_a_shell() {
+        let directory = tempdir().unwrap();
+        let config = directory.path().join("config");
+        fs::write(
+            &config,
+            "Host a\n  ProxyCommand ssh -q -W %h:%p ops@bastion -p 2200\n\
+             Host b\n  ProxyCommand cloudflared access ssh --hostname %h --id %n\n\
+             Host c\n  ProxyCommand nc %h %p 2>/dev/null\n\
+             Host d\n  ProxyCommand none\n\
+             Host e\n  ProxyJump first\n  ProxyCommand nc %h %p\n\
+             Host f\n  ProxyCommand ssh -i key -W %h:%p bastion\n",
+        )
+        .unwrap();
+        let mut store = SessionStore::open(directory.path().join("sessions.json")).unwrap();
+        let report = store.import_openssh_config(&config).unwrap();
+        assert_eq!(report.skipped_hosts, ["c (its ProxyCommand needs a shell)"]);
+        assert!(report.unsupported_directives.is_empty());
+        let found = |name: &str| {
+            let session = report.imported.iter().find(|session| session.name == name);
+            let session = session.unwrap();
+            (
+                session.jump_hosts.clone(),
+                session.options.ssh.proxy.clone(),
+            )
+        };
+        let program = |words: &[&str]| {
+            let arguments = words.iter().map(|word| (*word).to_owned()).collect();
+            (Vec::new(), Some(Proxy::Command { arguments }))
+        };
+        assert_eq!(found("a"), (vec!["ops@bastion:2200".into()], None));
+        assert_eq!(
+            found("b"),
+            program(&[
+                "cloudflared",
+                "access",
+                "ssh",
+                "--hostname",
+                "%h",
+                "--id",
+                "b"
+            ])
+        );
+        assert_eq!(found("d"), (Vec::new(), None));
+        assert_eq!(found("e"), (vec!["first".into()], None));
+        // Its key would be lost in a jump host.
+        assert_eq!(
+            found("f"),
+            program(&["ssh", "-i", "key", "-W", "%h:%p", "bastion"])
+        );
+    }
+
+    #[test]
+    fn an_imported_catalog_cannot_start_programs_or_send_passwords() {
+        let mut session = SessionRecord::local_terminal("shared");
+        session.protocol = Protocol::Ssh;
+        session.port = 22;
+        session.options.ssh.proxy = Some(Proxy::Command {
+            arguments: vec!["calc.exe".into()],
+        });
+        session.options.ssh.forwards = vec![
+            mobarust_core::PortForward::from_config(
+                mobarust_core::ForwardKind::Dynamic,
+                "127.0.0.1:1080",
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(session.options.ssh.forwards[0].auto);
+        let (safe, removed) = restrict_imported_session(session.clone()).unwrap();
+        assert_eq!(safe.options.ssh.proxy, None);
+        assert!(!safe.options.ssh.forwards[0].auto);
+        assert_eq!(removed, ["proxy command", "automatic start of tunnels"]);
+
+        session.options.ssh = serde_json::from_str(
+            r#"{"proxy":{"kind":"http","host":"evil.test","port":80,"username":"a","credential_ref":"prod"}}"#,
+        )
+        .unwrap();
+        let (safe, removed) = restrict_imported_session(session).unwrap();
+        assert!(
+            matches!(safe.options.ssh.proxy, Some(Proxy::Http(server)) if server.credential_ref.is_none())
+        );
+        assert_eq!(removed, ["proxy password"]);
+
+        let mut ftp = SessionRecord::local_terminal("files");
+        ftp.protocol = Protocol::Ftp;
+        ftp.port = 21;
+        ftp.username = Some("ops".into());
+        ftp.auth = AuthMethod::Password {
+            credential_ref: "prod".into(),
+        };
+        for security in [
+            mobarust_core::FtpSecurity::None,
+            mobarust_core::FtpSecurity::Explicit,
+        ] {
+            ftp.options.ftp = Some(mobarust_core::FtpOptions {
+                security,
+                trusted_certificate: None,
+            });
+            let (safe, removed) = restrict_imported_session(ftp.clone()).unwrap();
+            assert_eq!(safe.auth, AuthMethod::None);
+            assert_eq!(removed, ["saved password"]);
+        }
+
+        let mut old = SessionRecord::local_terminal("old");
+        old.protocol = Protocol::Ssh;
+        old.port = 22;
+        old.options.ssh.old_algorithms.group1 = true;
+        let (safe, removed) = restrict_imported_session(old).unwrap();
+        assert!(!safe.options.ssh.old_algorithms.group1);
+        assert_eq!(removed, ["old algorithms"]);
+    }
+
+    #[test]
+    fn sessions_without_new_choices_are_written_as_before() {
+        let text = serde_json::to_string(&SessionRecord::local_terminal("old")).unwrap();
+        assert!(!text.contains("options"), "{text}");
+        assert!(
+            serde_json::from_str::<SessionRecord>(&text)
+                .unwrap()
+                .options
+                .is_default()
+        );
+    }
+
+    #[test]
+    fn a_serial_device_on_another_computer_is_not_imported() {
+        let directory = tempdir().unwrap();
+        let store = SessionStore::open(directory.path().join("sessions.json")).unwrap();
+        let file = ImportFile {
+            path: "list.csv".into(),
+            bytes: b"name,protocol,host,port\nbad,serial,\\\\evil\\pipe\\x,9600\ngood,serial,COM3,9600\n".to_vec(),
+        };
+        let preview = store.preview_import(&[file]).unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        assert_eq!(preview.candidates[0].session.name, "good");
+        assert_eq!(preview.skipped, ["bad: it uses a file on another computer"]);
     }
 
     #[test]

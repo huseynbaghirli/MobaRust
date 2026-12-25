@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bitwarden;
 mod kube;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_quit;
 mod network;
 mod output;
+mod password_managers;
+mod programs;
 mod remote_desktop;
 mod serial;
 mod ssh;
@@ -14,22 +17,25 @@ mod terminal;
 #[cfg(windows)]
 mod windows_clipboard;
 
+use bitwarden::{Bitwarden, BitwardenItem, BitwardenStatus};
 use mobarust_core::{
     AppSettings, AuditEvent, AuditEventKind, AuthMethod, JumpHostRecord, Protocol,
-    RdpGatewayProfile, RemoteDesktopProfile, SerialProfile, SessionId, SessionRecord,
+    RdpGatewayProfile, RemoteDesktopProfile, SavedTunnel, SerialProfile, SessionId, SessionRecord,
     TelnetProfile,
 };
 use mobarust_network::{TcpCheckOptions, check_tcp, resolve_host};
 use mobarust_remote_desktop::HelperCommand;
 use mobarust_ssh::{SshError, SshFingerprintOptions, SshHostKeyInspection, inspect_host_key};
 use mobarust_store::{
-    AuditStore, ImportAction, ImportDecision, MacroStore, MobaXtermPreview, OpenSshImportReport,
-    SessionImportReport, SessionStore, SettingsStore, SnippetStore, StoreError,
+    AuditStore, ImportAction, ImportDecision, ImportFile, MacroStore, MobaXtermPreview,
+    OpenSshImportReport, SessionImportReport, SessionStore, SettingsStore, SnippetStore,
+    StoreError, read_import_path,
 };
 use mobarust_vault::{
     CredentialId, CredentialLookup, PlatformVault, PortableVault, SecretMaterial, VaultError,
 };
 use network::{NetworkManager, NetworkScanRequest};
+use password_managers::{ManagedItem, ManagerStatus, PasswordManagers};
 use remote_desktop::{
     RemoteDesktopConnectRequest, RemoteDesktopConnectResponse, RemoteDesktopManager, helper_program,
 };
@@ -135,6 +141,13 @@ struct SaveSshSessionRequest {
 struct SaveSerialSessionRequest {
     name: String,
     request: SerialConnectRequest,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveFtpSessionRequest {
+    name: String,
+    request: ssh::ftp::FtpConnectRequest,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -282,6 +295,8 @@ struct PortableVaultState {
 #[derive(Clone)]
 struct CredentialResolver {
     platform: PlatformVault,
+    bitwarden: Bitwarden,
+    managers: PasswordManagers,
     portable: Arc<Mutex<Option<PortableVault>>>,
 }
 
@@ -292,6 +307,18 @@ impl CredentialLookup for CredentialResolver {
             operation = "credential_lookup",
             credential_ref = ?logging::REDACTED,
         );
+        if let Some(item) = bitwarden::item_id(credential_id) {
+            return tokio::task::block_in_place(|| {
+                tauri::async_runtime::handle().block_on(self.bitwarden.password(item))
+            })
+            .map_err(VaultError::External);
+        }
+        if let Some(reference) = password_managers::reference(credential_id) {
+            return tokio::task::block_in_place(|| {
+                tauri::async_runtime::handle().block_on(self.managers.password(reference))
+            })
+            .map_err(VaultError::External);
+        }
         let portable = self.portable.lock().map_err(|_| {
             VaultError::PortableStateUnavailable("credential lookup lock poisoned".into())
         })?;
@@ -703,8 +730,11 @@ fn session_use_saved_password(
         .find(|session| session.id == id)
         .cloned()
         .ok_or("The saved session no longer exists.")?;
-    if !matches!(session.protocol, Protocol::Ssh | Protocol::Rdp | Protocol::Vnc) {
-        return Err("Only SSH, RDP and VNC profiles can use a saved password.".into());
+    if !matches!(
+        session.protocol,
+        Protocol::Ssh | Protocol::Rdp | Protocol::Vnc | Protocol::Ftp
+    ) {
+        return Err("Only SSH, FTP, RDP and VNC profiles can use a saved password.".into());
     }
     session.auth = AuthMethod::Password {
         credential_ref: credential_ref.into(),
@@ -907,7 +937,7 @@ fn session_import_openssh(
     let path = payload
         .path
         .filter(|path| !path.trim().is_empty())
-        .map(|path| expand_user_path(&path))
+        .map(|path| ssh::expand_user_path(&path))
         .ok_or_else(|| {
             "an explicit OpenSSH config path is required; MobaRust never reads ~/.ssh/config automatically".to_owned()
         })?;
@@ -933,6 +963,56 @@ fn session_preview_mobaxterm(
         .lock()
         .map_err(|_| "session store lock poisoned".to_owned())?
         .preview_mobaxterm_bytes(&payload.bytes)
+        .map_err(|error| error.to_string())
+}
+
+/// Reads the chosen files of PuTTY, SecureCRT, MobaXterm or a spreadsheet.
+#[tauri::command(async)]
+fn session_preview_import(
+    store: State<'_, Mutex<SessionStore>>,
+    files: Vec<ImportedFile>,
+) -> Result<MobaXtermPreview, String> {
+    if files.iter().map(|file| file.bytes.len()).sum::<usize>() > MAX_IMPORT_BYTES {
+        return Err("These files have more than 16 MiB. Choose fewer files.".into());
+    }
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|file| ImportFile {
+            path: file.path,
+            bytes: file.bytes,
+        })
+        .collect();
+    preview_import(&store, &files)
+}
+
+const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedFile {
+    path: String,
+    bytes: Vec<u8>,
+}
+
+/// The same for a file or folder whose path the user typed.
+#[tauri::command(async)]
+fn session_preview_import_path(
+    store: State<'_, Mutex<SessionStore>>,
+    path: String,
+) -> Result<MobaXtermPreview, String> {
+    let files = read_import_path(&ssh::expand_user_path(path.trim()))
+        .map_err(|error| format!("This path cannot be read: {error}"))?;
+    preview_import(&store, &files)
+}
+
+fn preview_import(
+    store: &State<'_, Mutex<SessionStore>>,
+    files: &[ImportFile],
+) -> Result<MobaXtermPreview, String> {
+    store
+        .lock()
+        .map_err(|_| "session store lock poisoned".to_owned())?
+        .preview_import(files)
         .map_err(|error| error.to_string())
 }
 
@@ -1078,10 +1158,33 @@ fn settings_save(
     store: State<'_, Mutex<SettingsStore>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    store
+    let mut store = store
         .lock()
-        .map_err(|_| "settings store lock poisoned".to_owned())?
-        .save(settings)
+        .map_err(|_| "settings store lock poisoned".to_owned())?;
+    // The window that sends the settings may have opened before a tunnel was added.
+    let tunnels = store.get().tunnels.clone();
+    store
+        .save(AppSettings {
+            tunnels,
+            ..settings
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+fn tunnels_save(
+    store: State<'_, Mutex<SettingsStore>>,
+    tunnels: Vec<SavedTunnel>,
+) -> Result<AppSettings, String> {
+    let mut store = store
+        .lock()
+        .map_err(|_| "settings store lock poisoned".to_owned())?;
+    let settings = store.get().clone();
+    store
+        .save(AppSettings {
+            tunnels,
+            ..settings
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -1144,6 +1247,57 @@ fn audit_clear(store: State<'_, Mutex<AuditStore>>) -> Result<(), String> {
         .map_err(|_| "audit store lock poisoned".to_owned())?
         .clear()
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn bitwarden_status(state: State<'_, Bitwarden>) -> Result<BitwardenStatus, String> {
+    state.status().await
+}
+
+#[tauri::command]
+async fn bitwarden_unlock(
+    state: State<'_, Bitwarden>,
+    payload: PortableVaultPassphraseRequest,
+) -> Result<BitwardenStatus, String> {
+    state.unlock(payload.passphrase).await
+}
+
+#[tauri::command]
+async fn bitwarden_lock(state: State<'_, Bitwarden>) -> Result<BitwardenStatus, String> {
+    state.lock().await
+}
+
+#[tauri::command]
+async fn bitwarden_items(state: State<'_, Bitwarden>) -> Result<Vec<BitwardenItem>, String> {
+    state.items().await
+}
+
+#[tauri::command]
+fn password_manager_status(managers: State<'_, PasswordManagers>, manager: &str) -> ManagerStatus {
+    managers.status(manager)
+}
+
+#[tauri::command]
+async fn password_manager_items(
+    managers: State<'_, PasswordManagers>,
+    manager: String,
+) -> Result<Vec<ManagedItem>, String> {
+    managers.items(&manager).await
+}
+
+#[tauri::command]
+async fn keepassxc_unlock(
+    managers: State<'_, PasswordManagers>,
+    path: String,
+    key_file: Option<String>,
+    payload: PortableVaultPassphraseRequest,
+) -> Result<Vec<ManagedItem>, String> {
+    managers.unlock(path, key_file, payload.passphrase).await
+}
+
+#[tauri::command]
+fn keepassxc_lock(managers: State<'_, PasswordManagers>) {
+    managers.lock();
 }
 
 /// Store a secret only after an explicit user action. The secret is never
@@ -1392,6 +1546,7 @@ fn session_save_ssh(
         environment,
         startup_directory,
         startup_command,
+        ssh,
         ..
     } = request;
     let auth = match request_auth {
@@ -1485,6 +1640,10 @@ fn session_save_ssh(
         serial_profile: None,
         telnet_profile: None,
         remote_desktop_profile: None,
+        options: mobarust_core::SessionOptions {
+            ssh,
+            ..Default::default()
+        },
     };
     store
         .lock()
@@ -1539,6 +1698,62 @@ fn session_save_serial(
         }),
         telnet_profile: None,
         remote_desktop_profile: None,
+        options: Default::default(),
+    };
+    store
+        .lock()
+        .map_err(|_| "session store lock poisoned".to_owned())?
+        .save(session)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+fn session_save_ftp(
+    store: State<'_, Mutex<SessionStore>>,
+    payload: SaveFtpSessionRequest,
+) -> Result<SessionRecord, String> {
+    let SaveFtpSessionRequest { name, request } = payload;
+    let session = SessionRecord {
+        id: SessionId::new(),
+        name,
+        protocol: Protocol::Ftp,
+        hostname: request.host,
+        port: request.port,
+        username: Some(request.username),
+        auth: match request.credential_id {
+            Some(id) => AuthMethod::Password {
+                credential_ref: CredentialId::new(id)
+                    .map_err(|error| error.to_string())?
+                    .as_str()
+                    .to_owned(),
+            },
+            None => AuthMethod::None,
+        },
+        last_used_at: None,
+        known_hosts_path: None,
+        pinned_fingerprint: None,
+        x11_display: None,
+        x11_single_connection: false,
+        server_alive_interval: None,
+        folder: Some("File servers".into()),
+        tags: vec!["ftp".into()],
+        favorite: false,
+        startup_directory: None,
+        startup_command: None,
+        environment: Vec::new(),
+        jump_hosts: Vec::new(),
+        jump_host_profiles: Vec::new(),
+        notes: None,
+        serial_profile: None,
+        telnet_profile: None,
+        remote_desktop_profile: None,
+        options: mobarust_core::SessionOptions {
+            ftp: Some(mobarust_core::FtpOptions {
+                security: request.security,
+                trusted_certificate: request.trusted_certificate,
+            }),
+            ..Default::default()
+        },
     };
     store
         .lock()
@@ -1596,6 +1811,7 @@ fn session_save_telnet(
             rows,
         }),
         remote_desktop_profile: None,
+        options: Default::default(),
     };
     store
         .lock()
@@ -1679,6 +1895,7 @@ fn session_save_remote_desktop(
             reconnect_enabled: request.reconnect_enabled,
             reconnect_attempts: request.reconnect_attempts,
         }),
+        options: Default::default(),
     };
     store
         .lock()
@@ -1812,18 +2029,6 @@ fn network_scan_cancel(
         .map_err(|error| error.to_string())
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~" {
-        return std::env::home_dir().unwrap_or_else(|| PathBuf::from(path));
-    }
-    if let Some(relative) = path.strip_prefix("~/")
-        && let Some(home) = std::env::home_dir()
-    {
-        return home.join(relative);
-    }
-    PathBuf::from(path)
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SshConnectFailure {
@@ -1833,6 +2038,20 @@ struct SshConnectFailure {
 }
 
 impl SshConnectFailure {
+    /// What to tell about a failed connection to these servers.
+    fn explainer(request: &SshConnectRequest) -> impl FnOnce(SshManagerError) -> Self + use<> {
+        let untrusted_target = (request.known_hosts_path.is_none()
+            && request.pinned_fingerprint.is_none())
+        .then(|| (request.host.clone(), request.port));
+        let untrusted_jumps: Vec<_> = request
+            .jump_hosts
+            .iter()
+            .filter(|jump| jump.known_hosts_path.is_none() && jump.pinned_fingerprint.is_none())
+            .map(|jump| (jump.host.clone(), jump.port))
+            .collect();
+        move |error| Self::new(error, untrusted_target, &untrusted_jumps)
+    }
+
     fn new(
         error: SshManagerError,
         untrusted_target: Option<(String, u16)>,
@@ -1882,19 +2101,23 @@ async fn ssh_connect(
     auth_events: tauri::ipc::Channel<ssh::SshAuthEvent>,
 ) -> Result<ssh::SshConnectResponse, SshConnectFailure> {
     let vault: Arc<dyn CredentialLookup> = Arc::new(vault.inner().clone());
-    let untrusted_target = (request.known_hosts_path.is_none()
-        && request.pinned_fingerprint.is_none())
-    .then(|| (request.host.clone(), request.port));
-    let untrusted_jumps: Vec<_> = request
-        .jump_hosts
-        .iter()
-        .filter(|jump| jump.known_hosts_path.is_none() && jump.pinned_fingerprint.is_none())
-        .map(|jump| (jump.host.clone(), jump.port))
-        .collect();
+    let explain = SshConnectFailure::explainer(&request);
     manager
         .connect(app, vault, request, auth_events)
         .await
-        .map_err(|error| SshConnectFailure::new(error, untrusted_target, &untrusted_jumps))
+        .map_err(explain)
+}
+
+#[tauri::command]
+async fn ftp_connect(
+    app: tauri::AppHandle,
+    manager: State<'_, SshManager>,
+    vault: State<'_, CredentialResolver>,
+    request: ssh::ftp::FtpConnectRequest,
+    auth_events: tauri::ipc::Channel<ssh::SshAuthEvent>,
+) -> Result<ssh::SshConnectResponse, ssh::ftp::FtpConnectFailure> {
+    let vault: Arc<dyn CredentialLookup> = Arc::new(vault.inner().clone());
+    manager.connect_ftp(app, vault, request, auth_events).await
 }
 
 #[tauri::command]
@@ -2188,7 +2411,11 @@ fn write_new_text_file(path: &Path, text: &str) -> Result<(), String> {
 }
 
 #[derive(serde::Serialize)]
-struct PublicIpInfo { ip: String, country_code: String, country: String }
+struct PublicIpInfo {
+    ip: String,
+    country_code: String,
+    country: String,
+}
 
 /// Looks up this machine's public IP and country for the title bar. Plain HTTP on
 /// purpose (no TLS client is bundled); the reply is only an address and a country
@@ -2197,26 +2424,51 @@ struct PublicIpInfo { ip: String, country_code: String, country: String }
 async fn public_ip_info() -> Result<PublicIpInfo, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let work = async {
-        let mut stream = tokio::net::TcpStream::connect(("ip-api.com", 80)).await.map_err(|e| e.to_string())?;
+        let mut stream = tokio::net::TcpStream::connect(("ip-api.com", 80))
+            .await
+            .map_err(|e| e.to_string())?;
         let request = "GET /json/?fields=status,country,countryCode,query HTTP/1.1\r\nHost: ip-api.com\r\nUser-Agent: mobarust\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
-        stream.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
-        stream.take(16 * 1024).read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
+        stream
+            .take(16 * 1024)
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&raw);
         let body = text.split("\r\n\r\n").nth(1).ok_or("empty reply")?;
         let start = body.find('{').ok_or("no json")?;
         let end = body.rfind('}').ok_or("no json")?;
-        let value: serde_json::Value = serde_json::from_str(&body[start..=end]).map_err(|e| e.to_string())?;
-        let field = |name: &str| value.get(name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let value: serde_json::Value =
+            serde_json::from_str(&body[start..=end]).map_err(|e| e.to_string())?;
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
         let ip = field("query");
         let country_code = field("countryCode");
-        if value.get("status").and_then(|v| v.as_str()) != Some("success") || ip.parse::<std::net::IpAddr>().is_err()
-            || country_code.len() != 2 || !country_code.chars().all(|c| c.is_ascii_alphabetic()) {
+        if value.get("status").and_then(|v| v.as_str()) != Some("success")
+            || ip.parse::<std::net::IpAddr>().is_err()
+            || country_code.len() != 2
+            || !country_code.chars().all(|c| c.is_ascii_alphabetic())
+        {
             return Err("lookup failed".to_string());
         }
-        Ok(PublicIpInfo { ip, country_code: country_code.to_ascii_lowercase(), country: field("country") })
+        Ok(PublicIpInfo {
+            ip,
+            country_code: country_code.to_ascii_lowercase(),
+            country: field("country"),
+        })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(6), work).await.map_err(|_| "timed out".to_string())?
+    tokio::time::timeout(std::time::Duration::from_secs(6), work)
+        .await
+        .map_err(|_| "timed out".to_string())?
 }
 
 /// Opens a saved web page in its own browser window. The window has no label
@@ -2224,17 +2476,29 @@ async fn public_ip_info() -> Result<PublicIpInfo, String> {
 #[tauri::command]
 async fn browser_open(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
     static NEXT_BROWSER_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Enter a full web address such as https://example.com.".to_string())?;
+    let parsed = tauri::Url::parse(url.trim())
+        .map_err(|_| "Enter a full web address such as https://example.com.".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("Only http:// and https:// addresses can be opened.".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Remove the username and password from the address.".into());
     }
-    let label = format!("web-{}", NEXT_BROWSER_WINDOW.fetch_add(1, Ordering::Relaxed));
-    let window_title: String = title.chars().filter(|ch| !ch.is_control()).take(80).collect();
+    let label = format!(
+        "web-{}",
+        NEXT_BROWSER_WINDOW.fetch_add(1, Ordering::Relaxed)
+    );
+    let window_title: String = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(80)
+        .collect();
     tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed))
-        .title(if window_title.is_empty() { "MobaRust browser" } else { &window_title })
+        .title(if window_title.is_empty() {
+            "MobaRust browser"
+        } else {
+            &window_title
+        })
         .inner_size(1180.0, 780.0)
         .build()
         .map_err(|error| format!("The browser window could not be opened: {error}"))?;
@@ -2244,7 +2508,10 @@ async fn browser_open(app: tauri::AppHandle, url: String, title: String) -> Resu
 const WEB_TAB_PREFIX: &str = "webtab-";
 
 fn web_tab_label(tab_id: &str) -> Result<String, String> {
-    let clean: String = tab_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_').collect();
+    let clean: String = tab_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .collect();
     if clean.is_empty() || clean.len() > 96 {
         return Err("This browser tab has an invalid id.".into());
     }
@@ -2252,7 +2519,8 @@ fn web_tab_label(tab_id: &str) -> Result<String, String> {
 }
 
 fn checked_web_url(url: &str) -> Result<tauri::Url, String> {
-    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Enter a full web address such as https://example.com.".to_string())?;
+    let parsed = tauri::Url::parse(url.trim())
+        .map_err(|_| "Enter a full web address such as https://example.com.".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("Only http:// and https:// addresses can be opened.".into());
     }
@@ -2266,13 +2534,23 @@ fn checked_web_url(url: &str) -> Result<tauri::Url, String> {
 /// webview is a child of the main window and has no capability, so the remote
 /// page cannot call any app command.
 #[tauri::command]
-async fn web_tab_open(app: tauri::AppHandle, tab_id: String, url: String, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+async fn web_tab_open(
+    app: tauri::AppHandle,
+    tab_id: String,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
     let label = web_tab_label(&tab_id)?;
     let parsed = checked_web_url(&url)?;
     if app.get_webview(&label).is_some() {
         return Ok(());
     }
-    let window = app.get_window("main").ok_or_else(|| "The main window is not available.".to_string())?;
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "The main window is not available.".to_string())?;
     window
         .add_child(
             tauri::webview::WebviewBuilder::new(label, tauri::WebviewUrl::External(parsed)),
@@ -2284,12 +2562,26 @@ async fn web_tab_open(app: tauri::AppHandle, tab_id: String, url: String, x: f64
 }
 
 #[tauri::command]
-async fn web_tab_bounds(app: tauri::AppHandle, tab_id: String, x: f64, y: f64, width: f64, height: f64, visible: bool) -> Result<(), String> {
+async fn web_tab_bounds(
+    app: tauri::AppHandle,
+    tab_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> Result<(), String> {
     let label = web_tab_label(&tab_id)?;
-    let Some(webview) = app.get_webview(&label) else { return Ok(()) };
+    let Some(webview) = app.get_webview(&label) else {
+        return Ok(());
+    };
     if visible {
-        webview.set_position(tauri::LogicalPosition::new(x, y)).map_err(|error| error.to_string())?;
-        webview.set_size(tauri::LogicalSize::new(width.max(1.0), height.max(1.0))).map_err(|error| error.to_string())?;
+        webview
+            .set_position(tauri::LogicalPosition::new(x, y))
+            .map_err(|error| error.to_string())?;
+        webview
+            .set_size(tauri::LogicalSize::new(width.max(1.0), height.max(1.0)))
+            .map_err(|error| error.to_string())?;
         webview.show().map_err(|error| error.to_string())?;
     } else {
         webview.hide().map_err(|error| error.to_string())?;
@@ -2309,7 +2601,10 @@ async fn web_tab_close(app: tauri::AppHandle, tab_id: String) -> Result<(), Stri
 const DETACHED_PREFIX: &str = "detached-";
 
 fn detached_label(terminal_id: &str) -> Result<String, String> {
-    let clean: String = terminal_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_').collect();
+    let clean: String = terminal_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .collect();
     if clean.is_empty() || clean.len() > 96 {
         return Err("This tab cannot be moved to its own window.".into());
     }
@@ -2319,18 +2614,36 @@ fn detached_label(terminal_id: &str) -> Result<String, String> {
 /// Shows a running terminal in its own window. The session stays alive in the main
 /// window; the new window mirrors its output and sends input back to the same session.
 #[tauri::command]
-async fn terminal_detach(app: tauri::AppHandle, terminal_id: String, title: String, x: Option<f64>, y: Option<f64>) -> Result<(), String> {
+async fn terminal_detach(
+    app: tauri::AppHandle,
+    terminal_id: String,
+    title: String,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<(), String> {
     let label = detached_label(&terminal_id)?;
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.set_focus();
         return Ok(());
     }
-    let window_title: String = title.chars().filter(|ch| !ch.is_control()).take(80).collect();
+    let window_title: String = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(80)
+        .collect();
     let clean = label.trim_start_matches(DETACHED_PREFIX);
-    let mut builder = tauri::WebviewWindowBuilder::new(&app, label.clone(), tauri::WebviewUrl::App(format!("index.html?detached={clean}").into()))
-        .title(if window_title.is_empty() { "MobaRust terminal" } else { &window_title })
-        .inner_size(960.0, 620.0);
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        label.clone(),
+        tauri::WebviewUrl::App(format!("index.html?detached={clean}").into()),
+    )
+    .title(if window_title.is_empty() {
+        "MobaRust terminal"
+    } else {
+        &window_title
+    })
+    .inner_size(960.0, 620.0);
     if let (Some(x), Some(y)) = (x, y) {
         builder = builder.position((x - 480.0).max(-4000.0), (y - 20.0).max(-4000.0));
     }
@@ -2352,7 +2665,8 @@ fn terminal_reattach(app: tauri::AppHandle, terminal_id: String) -> Result<(), S
 
 /// Extensions that launch code on their own and are never opened from a remote download.
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "lnk", "reg", "hta", "cpl", "dll", "msc", "pif", "appx", "msix",
+    "exe", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+    "lnk", "reg", "hta", "cpl", "dll", "msc", "pif", "appx", "msix",
 ];
 
 fn open_cache_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -2361,7 +2675,8 @@ fn open_cache_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .app_cache_dir()
         .map_err(|error| format!("The cache folder is unavailable: {error}"))?
         .join("open");
-    std::fs::create_dir_all(&root).map_err(|error| format!("The cache folder could not be created: {error}"))?;
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("The cache folder could not be created: {error}"))?;
     Ok(root)
 }
 
@@ -2379,37 +2694,55 @@ fn local_open_prepare(app: tauri::AppHandle, name: String) -> Result<String, Str
     if let Ok(entries) = std::fs::read_dir(&root) {
         let day = std::time::Duration::from_secs(24 * 60 * 60);
         for entry in entries.flatten() {
-            let old = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|time| time.elapsed().ok()).is_some_and(|age| age > day);
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age > day);
             if old {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
     let folder = root.join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&folder).map_err(|error| format!("The cache folder could not be created: {error}"))?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("The cache folder could not be created: {error}"))?;
     Ok(folder.join(file_name).to_string_lossy().into_owned())
 }
 
 /// The part after the last dot, as Windows reads it: ".bat" is a batch file
 /// too, and trailing dots and spaces do not count.
 fn open_extension(file: &Path) -> String {
-    let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let trimmed = name.trim_end_matches(['.', ' ']);
-    trimmed.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).unwrap_or_default()
+    trimmed
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 /// Opens a file previously downloaded into the open-cache with the system's
 /// default program, or with the "Open with" chooser on Windows.
 #[tauri::command]
 fn local_open_file(app: tauri::AppHandle, path: String, chooser: bool) -> Result<(), String> {
-    let root = open_cache_root(&app)?.canonicalize().map_err(|error| error.to_string())?;
-    let file = PathBuf::from(&path).canonicalize().map_err(|_| "The downloaded file is missing.".to_string())?;
+    let root = open_cache_root(&app)?
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let file = PathBuf::from(&path)
+        .canonicalize()
+        .map_err(|_| "The downloaded file is missing.".to_string())?;
     if !file.starts_with(&root) || !file.is_file() {
         return Err("Only files downloaded for opening can be launched.".into());
     }
     let extension = open_extension(&file);
     if BLOCKED_OPEN_EXTENSIONS.contains(&extension.as_str()) {
-        return Err(format!("Files of type .{extension} are not opened automatically. Download it and run it yourself if you trust it."));
+        return Err(format!(
+            "Files of type .{extension} are not opened automatically. Download it and run it yourself if you trust it."
+        ));
     }
     let mut command = if cfg!(windows) {
         if chooser {
@@ -2422,11 +2755,18 @@ fn local_open_file(app: tauri::AppHandle, path: String, chooser: bool) -> Result
             command
         }
     } else {
-        let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
         command.arg(&file);
         command
     };
-    command.spawn().map(|_| ()).map_err(|error| format!("The file could not be opened: {error}"))
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("The file could not be opened: {error}"))
 }
 
 #[tauri::command]
@@ -2470,9 +2810,12 @@ async fn local_import_text(window: tauri::Window) -> Result<Option<String>, Stri
     let path = file.path().to_owned();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         use std::io::Read;
-        let handle = std::fs::File::open(&path).map_err(|_| "The file could not be opened.".to_string())?;
+        let handle =
+            std::fs::File::open(&path).map_err(|_| "The file could not be opened.".to_string())?;
         let mut bytes = Vec::new();
-        handle.take(MAX_LOCAL_TEXT_EXPORT_BYTES as u64 + 1).read_to_end(&mut bytes)
+        handle
+            .take(MAX_LOCAL_TEXT_EXPORT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|_| "The file could not be read.".to_string())?;
         if bytes.len() > MAX_LOCAL_TEXT_EXPORT_BYTES {
             return Err("The file is larger than 16 MiB.".into());
@@ -3009,8 +3352,14 @@ fn main() {
             let platform_vault = PlatformVault::default();
             let portable_vault = Arc::new(Mutex::new(None));
             app.manage(platform_vault.clone());
+            let bitwarden = Bitwarden::default();
+            app.manage(bitwarden.clone());
+            let managers = PasswordManagers::default();
+            app.manage(managers.clone());
             app.manage(CredentialResolver {
                 platform: platform_vault,
+                bitwarden,
+                managers,
                 portable: Arc::clone(&portable_vault),
             });
             app.manage(PortableVaultState {
@@ -3075,6 +3424,8 @@ fn main() {
             session_pin_host_key,
             session_import_openssh,
             session_preview_mobaxterm,
+            session_preview_import,
+            session_preview_import_path,
             session_apply_import,
             launch_open_group,
             session_export,
@@ -3084,6 +3435,15 @@ fn main() {
             session_touch,
             settings_get,
             settings_save,
+            tunnels_save,
+            bitwarden_status,
+            bitwarden_unlock,
+            bitwarden_lock,
+            bitwarden_items,
+            password_manager_status,
+            password_manager_items,
+            keepassxc_unlock,
+            keepassxc_lock,
             settings_reset,
             settings_export,
             settings_import,
@@ -3108,6 +3468,7 @@ fn main() {
             session_save_ssh,
             session_save_serial,
             session_save_telnet,
+            session_save_ftp,
             session_save_remote_desktop,
             session_delete,
             network_resolve_host,
@@ -3130,6 +3491,7 @@ fn main() {
             remote_desktop_clipboard,
             remote_desktop_stop,
             ssh_connect,
+            ssh::mosh::mosh_connect,
             ssh_open_shared,
             ssh_authentication_answer,
             ssh_write,
@@ -3156,7 +3518,9 @@ fn main() {
             ssh_start_dynamic_forward,
             ssh_start_remote_forward,
             ssh_cancel_tunnel,
+            ssh::saved_tunnels::ssh_open_tunnel,
             telnet_connect,
+            ftp_connect,
             telnet_write,
             telnet_resize,
             telnet_attach,
@@ -3191,7 +3555,10 @@ fn main() {
             event: WindowEvent::Destroyed,
             ..
         } if label.starts_with(DETACHED_PREFIX) => {
-            let _ = app.emit("tab://reattached", label.trim_start_matches(DETACHED_PREFIX).to_string());
+            let _ = app.emit(
+                "tab://reattached",
+                label.trim_start_matches(DETACHED_PREFIX).to_string(),
+            );
         }
         RunEvent::ExitRequested { api, code, .. } if !exit_ready.load(Ordering::Acquire) => {
             api.prevent_exit();
@@ -3245,10 +3612,13 @@ mod tests {
 
     #[test]
     fn a_file_named_only_by_its_extension_is_still_blocked() {
-        use super::{open_extension, BLOCKED_OPEN_EXTENSIONS};
+        use super::{BLOCKED_OPEN_EXTENSIONS, open_extension};
         use std::path::Path;
         for name in [".bat", "a.BAT", "a.exe. ", "x.tar.cmd"] {
-            assert!(BLOCKED_OPEN_EXTENSIONS.contains(&open_extension(Path::new(name)).as_str()), "{name}");
+            assert!(
+                BLOCKED_OPEN_EXTENSIONS.contains(&open_extension(Path::new(name)).as_str()),
+                "{name}"
+            );
         }
         assert_eq!(open_extension(Path::new("Makefile")), "");
     }

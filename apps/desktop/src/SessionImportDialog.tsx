@@ -2,6 +2,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, FileUp, LoaderCircle, X } from "lucide-react";
 import { Modal } from "./Modal";
+import type { SshOptions } from "./ssh-options";
 
 type ImportedSession = {
   id: string;
@@ -13,6 +14,7 @@ type ImportedSession = {
   folder?: string | null;
   auth?: { kind: string; keyRef?: string };
   jump_host_profiles?: { host: string }[];
+  options?: { ssh?: SshOptions };
   serial_profile?: { device: string; baud_rate: number } | null;
 } & Record<string, unknown>;
 type Candidate = { session: ImportedSession; duplicateOf: string | null };
@@ -20,9 +22,9 @@ type Preview = { candidates: Candidate[]; skipped: string[]; warnings: string[] 
 type Action = "add" | "replace" | "skip";
 type ImportReport = { importedCount: number; skipped: string[] };
 
-const MAX_BYTES = 1024 * 1024;
+const MAX_BYTES = 4 * 1024 * 1024;
 
-export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => void; onImported: (message: string) => void }) {
+export function SessionImportDialog({ onClose, onImported }: { onClose: () => void; onImported: (message: string) => void }) {
   const [fileName, setFileName] = useState<string | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [actions, setActions] = useState<Action[]>([]);
@@ -30,20 +32,16 @@ export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const choose = async (file: File | undefined) => {
-    if (!file) return;
+  const [path, setPath] = useState("");
+
+  const show = async (name: string, read: () => Promise<Preview>) => {
     setError(null);
     setPreview(null);
     setVisibleSkipped(100);
-    if (file.size > MAX_BYTES) {
-      setError("This file is larger than 1 MiB. Export only the session folders you need from MobaXterm.");
-      return;
-    }
     setBusy(true);
     try {
-      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-      const result = await invoke<Preview>("session_preview_mobaxterm", { payload: { bytes } });
-      setFileName(file.name);
+      const result = await read();
+      setFileName(name);
       setPreview(result);
       setActions(result.candidates.map((candidate) => candidate.duplicateOf ? "skip" : "add"));
     } catch (failure) {
@@ -51,6 +49,19 @@ export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => 
     } finally {
       setBusy(false);
     }
+  };
+  const choose = async (files: File[]) => {
+    if (files.length === 0) return;
+    if (files.some((file) => file.size > MAX_BYTES)) {
+      setError("This file is larger than 4 MiB. Export only the sessions you need.");
+      return;
+    }
+    await show(files.length === 1 ? files[0].name : `${files.length} files`, async () => invoke<Preview>("session_preview_import", {
+      files: await Promise.all(files.map(async (file) => ({ path: file.webkitRelativePath || file.name, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) }))),
+    }));
+  };
+  const readPath = () => {
+    if (!busy && path.trim()) void show(path.trim(), () => invoke<Preview>("session_preview_import_path", { path }));
   };
 
   const setAllDuplicates = (action: Action) => setActions((current) => current.map((value, index) => preview?.candidates[index].duplicateOf ? action : value));
@@ -63,7 +74,7 @@ export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => 
       const decisions = preview.candidates.map((candidate, index) => ({ session: candidate.session, action: actions[index], replaceId: actions[index] === "replace" ? candidate.duplicateOf : null }));
       const report = await invoke<ImportReport>("session_apply_import", { decisions });
       const skipped = preview.skipped.length + report.skipped.length;
-      onImported(`Imported ${report.importedCount} MobaXterm session${report.importedCount === 1 ? "" : "s"}${skipped ? ` · ${skipped} skipped` : ""}. Check the session notes for settings to review.`);
+      onImported(`Imported ${report.importedCount} session${report.importedCount === 1 ? "" : "s"}${skipped ? ` · ${skipped} skipped` : ""}. Check the session notes for settings to review.`);
       onClose();
     } catch (failure) {
       setError(`Import failed; your existing sessions were not changed. ${String(failure)}`);
@@ -75,17 +86,30 @@ export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => 
   const counts = { add: actions.filter((a) => a === "add").length, replace: actions.filter((a) => a === "replace").length, skip: actions.filter((a) => a === "skip").length };
   const duplicates = preview?.candidates.filter((candidate) => candidate.duplicateOf).length ?? 0;
 
-  return <Modal labelledBy="mobaxterm-import-title" onClose={() => { if (!busy) onClose(); }}>
+  return <Modal labelledBy="session-import-title" onClose={() => { if (!busy) onClose(); }}>
     <section className="import-dialog">
       <header className="import-dialog-header">
-        <div><h2 id="mobaxterm-import-title">Import MobaXterm sessions</h2><p>Choose a <code>.mxtsessions</code>, <code>.moba</code> or <code>MobaXterm.ini</code> file. Review supported bookmarks and skipped entries before importing. Passwords are never read.</p></div>
+        <div><h2 id="session-import-title">Import sessions</h2><p>You see everything before it is saved. Passwords are counted, never read.</p></div>
         <button type="button" className="icon-button" aria-label="Close import" onClick={onClose} disabled={busy}><X size={16} /></button>
       </header>
       <label className="import-file-picker">
         <FileUp size={16} />
-        <span>{fileName ?? "Choose file…"}</span>
-        <input type="file" accept=".mxtsessions,.moba,.ini,.txt" data-initial-focus onChange={(event) => void choose(event.target.files?.[0])} disabled={busy} />
+        <span>{fileName ?? "Choose files…"}</span>
+        <input type="file" multiple accept=".mxtsessions,.moba,.ini,.txt,.reg,.xml,.csv" data-initial-focus onChange={(event) => void choose([...event.target.files ?? []])} disabled={busy} />
       </label>
+      <div className="import-path">
+        <input aria-label="File or folder" placeholder="Or a folder, such as the SecureCRT Sessions folder" value={path} onChange={(event) => setPath(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); readPath(); } }} disabled={busy} spellCheck={false} />
+        <button type="button" className="outline-button" onClick={readPath} disabled={busy || !path.trim()}>Read</button>
+      </div>
+      <details className="import-help">
+        <summary>Which files can be read?</summary>
+        <ul>
+          <li><b>PuTTY:</b> in the Registry Editor, export <code>HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions</code> to a <code>.reg</code> file. On Linux, choose <code>~/.putty/sessions</code>.</li>
+          <li><b>SecureCRT:</b> the <code>Sessions</code> folder, or an XML file from Tools → Export Settings.</li>
+          <li><b>MobaXterm:</b> a <code>.mxtsessions</code>, <code>.moba</code> or <code>MobaXterm.ini</code> file.</li>
+          <li><b>Spreadsheet:</b> a <code>.csv</code> file with a <code>host</code> column. <code>name</code>, <code>port</code>, <code>username</code>, <code>folder</code>, <code>tags</code> and <code>notes</code> are optional.</li>
+        </ul>
+      </details>
       {busy && <p className="import-status"><LoaderCircle className="spin" size={14} /> Working…</p>}
       {error && <div className="connect-error" role="alert"><span>{error}</span></div>}
       {preview && <>
@@ -112,6 +136,8 @@ export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => 
                 <small className="import-duplicate">{protocol}</small>
                 {["SSH", "RDP"].includes(session.protocol) && !session.username && <small className="import-duplicate">no user</small>}
                 {!!session.jump_host_profiles?.length && <small className="import-duplicate">via {session.jump_host_profiles.map((jump) => jump.host).join(" → ")}</small>}
+                {session.options?.ssh?.proxy && <small className="import-duplicate">through a proxy</small>}
+                {!!session.options?.ssh?.forwards?.length && <small className="import-duplicate">{session.options.ssh.forwards.length === 1 ? "1 port forward" : `${session.options.ssh.forwards.length} port forwards`}</small>}
                 {session.auth?.kind === "privateKey" && <small className="import-duplicate">key {session.auth.keyRef}</small>}
               </td>
               <td><select aria-label={`Import action for ${session.name}`} value={actions[index]} onChange={(event) => { const value = event.target.value as Action; setActions((current) => current.map((item, itemIndex) => itemIndex === index ? value : item)); }}>
@@ -123,9 +149,9 @@ export function MobaXtermImportDialog({ onClose, onImported }: { onClose: () => 
           })}</tbody>
         </table></div>}
         {preview.skipped.length > 0 && <details className="import-skipped">
-          <summary>{preview.skipped.length} bookmark{preview.skipped.length === 1 ? "" : "s"} not imported</summary>
+          <summary>{preview.skipped.length} session{preview.skipped.length === 1 ? "" : "s"} not imported</summary>
           <ul>{preview.skipped.slice(0, visibleSkipped).map((item, index) => <li key={`${index}:${item}`}>{item}</li>)}</ul>
-          {preview.skipped.length > visibleSkipped && <button type="button" className="link-button" onClick={() => setVisibleSkipped((count) => count + 100)}>Show more skipped bookmarks</button>}
+          {preview.skipped.length > visibleSkipped && <button type="button" className="link-button" onClick={() => setVisibleSkipped((count) => count + 100)}>Show more skipped sessions</button>}
         </details>}
       </>}
       <footer className="import-dialog-footer">

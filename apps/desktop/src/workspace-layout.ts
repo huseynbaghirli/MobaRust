@@ -1,23 +1,8 @@
+import { readUiPref, writeUiPref } from "./ui-prefs.ts";
 // Pure workspace helpers: UI preferences, closed-tab history, session-group
 // trees, bounded group opening and `--open-group` name resolution.
 
-const PREFIX = "mobarust.ui.";
-
-export function readUiPref(key: string): string | null {
-  try {
-    return globalThis.localStorage?.getItem(PREFIX + key) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export function writeUiPref(key: string, value: string): void {
-  try {
-    globalThis.localStorage?.setItem(PREFIX + key, value);
-  } catch {
-    // Preferences are conveniences; private or blocked storage is fine.
-  }
-}
+export { readUiPref, writeUiPref };
 
 function startupApprovals(): Record<string, unknown> {
   try {
@@ -27,6 +12,9 @@ function startupApprovals(): Record<string, unknown> {
     return {};
   }
 }
+
+/** Where the approval of a session's proxy program is kept, beside the one of its startup command. */
+export const proxyApproval = (sessionId: string) => `${sessionId}:proxy`;
 
 /** True only for the exact command the user approved on this device, so an
  * import or edit that changes it is asked about again. */

@@ -1,6 +1,6 @@
 import { SessionTypeIcon } from "./SessionTypeIcon";
 
-export type NewSessionType = "ssh" | "telnet" | "rdp" | "vnc" | "serial" | "web" | "kubernetes" | "wsl";
+export type NewSessionType = "ssh" | "telnet" | "rdp" | "vnc" | "serial" | "ftp" | "web" | "kubernetes" | "wsl";
 
 const TYPES: ReadonlyArray<{ readonly id: NewSessionType; readonly label: string; readonly icon: string; readonly hint: string }> = [
   { id: "ssh", label: "SSH", icon: "SSH", hint: "Secure shell and files" },
@@ -8,6 +8,7 @@ const TYPES: ReadonlyArray<{ readonly id: NewSessionType; readonly label: string
   { id: "rdp", label: "RDP", icon: "RDP", hint: "Windows remote desktop (experimental)" },
   { id: "vnc", label: "VNC", icon: "VNC", hint: "Shared screen (experimental)" },
   { id: "serial", label: "Serial", icon: "SERIAL", hint: "Serial port device" },
+  { id: "ftp", label: "FTP", icon: "FTP", hint: "Files on an FTP or FTPS server" },
   { id: "web", label: "Browser", icon: "WEB", hint: "Saved web page" },
   { id: "kubernetes", label: "Kubernetes", icon: "K8S", hint: "Terminal for a kubeconfig" },
   { id: "wsl", label: "WSL", icon: "WSL", hint: "Linux on this computer" },

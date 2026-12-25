@@ -7,8 +7,10 @@ members = [
   "crates/mobarust-vault",
   "crates/mobarust-remote-desktop",
   "crates/mobarust-telnet",
+  "crates/mobarust-ftp",
   "crates/mobarust-serial",
   "crates/mobarust-network",
+  "crates/mobarust-tls",
   "crates/mobarust-tools",
   "apps/desktop/src-tauri",
   "xtask",
@@ -30,6 +32,7 @@ sha2 = "0.11"
 thiserror = "2.0"
 uuid = { version = "1.18", features = ["serde", "v4"] }
 anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8"
 libc = "0.2"
 # Keep russh's own RSA feature off (RUSTSEC-2023-0071). mobarust-ssh signs

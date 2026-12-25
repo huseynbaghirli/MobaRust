@@ -1,6 +1,6 @@
-import { Cable, Globe, Network, ScreenShare, Server, ShipWheel, Terminal, type LucideIcon, type LucideProps } from "lucide-react";
+import { Cable, FolderSync, Globe, Network, ScreenShare, Server, ShipWheel, Terminal, type LucideIcon, type LucideProps } from "lucide-react";
 
-const ICONS: Readonly<Record<string, LucideIcon>> = { LOCAL: Terminal, WEB: Globe, K8S: ShipWheel, VNC: ScreenShare, TELNET: Network, SERIAL: Cable };
+const ICONS: Readonly<Record<string, LucideIcon>> = { LOCAL: Terminal, WEB: Globe, K8S: ShipWheel, VNC: ScreenShare, TELNET: Network, SERIAL: Cable, FTP: FolderSync };
 
 /** A monitor with a four-pane window, for Windows remote desktops. */
 function RemoteDesktopIcon({ size = 16, className }: LucideProps) {

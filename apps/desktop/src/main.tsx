@@ -1,14 +1,8 @@
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import App from "./App";
-import DetachedTerminal from "./DetachedTerminal";
+import { startLanguage } from "./languages";
 
-const detachedKey = new URLSearchParams(window.location.search).get("detached");
-
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    {detachedKey ? <DetachedTerminal detachedKey={detachedKey} /> : <App />}
-  </StrictMode>,
-);
+// The language comes first, because many texts are read only once.
+void startLanguage()
+  .catch((error: unknown) => console.warn("The interface stays in English:", error))
+  .then(() => import("./start"));

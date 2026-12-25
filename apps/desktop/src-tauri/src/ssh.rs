@@ -1,13 +1,14 @@
 use crate::output::{PacedOutput, push_pending_output};
 use mobarust_core::{
-    MAX_SERVER_ALIVE_INTERVAL_SECONDS, MAX_SSH_JUMP_HOSTS, TerminalInputError, TransferEvent,
-    TransferLifecycle, TransferState, Utf8OutputDecoder, validate_terminal_input,
+    MAX_SERVER_ALIVE_INTERVAL_SECONDS, MAX_SSH_JUMP_HOSTS, Proxy, ProxyServer, SshOptions,
+    TerminalInputError, TransferEvent, TransferLifecycle, TransferState, Utf8OutputDecoder,
+    validate_terminal_input,
 };
 use mobarust_ssh::{
     HostKeyPolicy, KeyboardInteractiveChallenge, MAX_KEYBOARD_INTERACTIVE_RESPONSE_BYTES,
     Secret as SshSecret, Socks5ReplyCode, SshConnectOptions, SshConnection, SshCredentials,
-    SshError, SshOutput, X11ForwardingOptions, negotiate_socks5, send_socks5_reply,
-    validate_forward_host,
+    SshError, SshExtras, SshOutput, SshProxy, SshProxyServer, X11ForwardingOptions,
+    negotiate_socks5, send_socks5_reply, validate_forward_host,
 };
 use mobarust_vault::{CredentialId, CredentialLookup, VaultError};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter};
 use thiserror::Error;
+
+use crate::programs;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
@@ -75,6 +78,8 @@ pub struct SshConnectRequest {
     pub startup_directory: Option<String>,
     #[serde(default)]
     pub startup_command: Option<String>,
+    #[serde(default)]
+    pub ssh: SshOptions,
     #[serde(default = "default_ssh_reconnect_attempts")]
     pub reconnect_attempts: u8,
     #[serde(default = "default_ssh_connect_timeout_ms")]
@@ -105,6 +110,13 @@ pub(crate) fn validate_ssh_connection_policy(
         return Err(SshManagerError::InvalidRequest(
             "reconnect attempts must be between 0 and 10".into(),
         ));
+    }
+    for options in
+        std::iter::once(&request.ssh).chain(request.jump_hosts.iter().map(|jump| &jump.ssh))
+    {
+        options
+            .validate()
+            .map_err(|error| SshManagerError::InvalidRequest(error.into()))?;
     }
     if !(100..=60_000).contains(&request.connect_timeout_ms) {
         return Err(SshManagerError::InvalidRequest(
@@ -157,6 +169,8 @@ pub struct SshJumpHostRequest {
     /// Zero disables it.
     #[serde(default)]
     pub server_alive_interval: Option<u64>,
+    #[serde(default)]
+    pub ssh: SshOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +220,8 @@ pub enum TransferProtocol {
     #[default]
     Sftp,
     Scp,
+    /// Chosen by the session, never by the user.
+    Ftp,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +269,8 @@ pub struct SshTunnelResponse {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum TunnelState {
+    /// A saved tunnel lost its connection and signs in again.
+    Reconnecting,
     Listening,
     Running,
     Stopping,
@@ -399,6 +417,10 @@ pub enum SshManagerError {
     MissingSession(String),
     #[error("SSH session command queue is closed")]
     Closed,
+    #[error("{0}")]
+    Mosh(String),
+    #[error("{0}")]
+    Listener(String),
     #[error("invalid SSH request: {0}")]
     InvalidRequest(String),
     #[error(transparent)]
@@ -445,6 +467,8 @@ struct SessionState {
     // Weak, so a registry entry never keeps a transport alive; lets another
     // tab open a shell on this authenticated connection.
     connection: std::sync::Weak<SshConnection>,
+    /// An FTP session, which has no shell.
+    files_only: bool,
 }
 
 struct RemoteSessionContext {
@@ -574,17 +598,26 @@ struct TunnelControl {
     cancel: watch::Sender<bool>,
 }
 
-#[cfg(not(test))]
-type TunnelListener = TcpListener;
-#[cfg(test)]
+/// Shared, because the listener of a saved tunnel outlives a lost connection.
 type TunnelListener = Arc<TcpListener>;
 
 async fn bind_tunnel_listener(host: &str, port: u16) -> std::io::Result<TunnelListener> {
-    let listener = TcpListener::bind((host, port)).await?;
-    // Tests can observe the original listener's lifetime even if its port is reused.
-    #[cfg(test)]
-    let listener = Arc::new(listener);
-    Ok(listener)
+    TcpListener::bind((host, port)).await.map(Arc::new)
+}
+
+fn listener_error(host: &str, port: u16, error: &std::io::Error) -> SshManagerError {
+    SshManagerError::Listener(match error.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            format!("Port {port} on {host} is already in use by another program or tunnel.")
+        }
+        std::io::ErrorKind::PermissionDenied => format!(
+            "This account may not listen on port {port}. It may be reserved, or need more rights."
+        ),
+        std::io::ErrorKind::AddrNotAvailable => {
+            format!("{host} is not an address of this computer.")
+        }
+        _ => format!("Could not listen on {host}:{port}: {error}"),
+    })
 }
 
 struct LocalForwardJob {
@@ -843,6 +876,7 @@ impl SshManager {
                     pending_output: Vec::new(),
                     output_decoder: Utf8OutputDecoder::default(),
                     connection: Arc::downgrade(&connection),
+                    files_only: false,
                 },
             );
         }
@@ -874,6 +908,15 @@ impl SshManager {
         });
 
         Ok(SshConnectResponse { terminal_id, host })
+    }
+
+    fn is_files_only(&self, terminal_id: &str) -> Result<bool, SshManagerError> {
+        self.sessions
+            .lock()
+            .map_err(|_| SshManagerError::Closed)?
+            .get(terminal_id)
+            .map(|session| session.files_only)
+            .ok_or_else(|| SshManagerError::MissingSession(terminal_id.into()))
     }
 
     fn session_connection(&self, terminal_id: &str) -> Result<Arc<SshConnection>, SshManagerError> {
@@ -1252,11 +1295,7 @@ impl SshManager {
         let sender = self.sender(&terminal_id)?;
         let listener = bind_tunnel_listener(&bind_host, request.bind_port)
             .await
-            .map_err(|error| {
-                SshManagerError::InvalidRequest(format!(
-                    "could not bind local tunnel listener: {error}"
-                ))
-            })?;
+            .map_err(|error| listener_error(&bind_host, request.bind_port, &error))?;
         let local_port = listener
             .local_addr()
             .map_err(|error| SshManagerError::InvalidRequest(error.to_string()))?
@@ -1326,9 +1365,7 @@ impl SshManager {
         let sender = self.sender(&terminal_id)?;
         let listener = bind_tunnel_listener(&bind_host, request.bind_port)
             .await
-            .map_err(|error| {
-                SshManagerError::InvalidRequest(format!("could not bind SOCKS listener: {error}"))
-            })?;
+            .map_err(|error| listener_error(&bind_host, request.bind_port, &error))?;
         let local_port = listener
             .local_addr()
             .map_err(|error| SshManagerError::InvalidRequest(error.to_string()))?
@@ -1483,6 +1520,11 @@ impl SshManager {
         let sender = self.sender(&terminal_id)?;
         let remote_path = validate_remote_file_path(&request.remote_path)?;
         let local_path = validate_local_file_path(&request.local_path)?;
+        if (request.protocol == TransferProtocol::Ftp) != self.is_files_only(&terminal_id)? {
+            return Err(SshManagerError::InvalidRequest(
+                "this session does not offer the chosen transfer protocol".into(),
+            ));
+        }
         if request.protocol == TransferProtocol::Scp && request.recursive {
             return Err(SshManagerError::InvalidRequest(
                 "SCP transfer manager supports single files only; use SFTP for directories".into(),
@@ -1816,8 +1858,14 @@ impl SshManager {
         }
     }
 
+    /// The entry of a saved tunnel stays: it outlives a lost connection, and
+    /// [`Self::release_tunnel`] ends it.
     fn finish_tunnel(&self, tunnel_id: &str) {
-        if let Ok(mut tunnels) = self.tunnels.lock() {
+        if let Ok(mut tunnels) = self.tunnels.lock()
+            && tunnels
+                .get(tunnel_id)
+                .is_some_and(|control| !control.terminal_id.is_empty())
+        {
             tunnels.remove(tunnel_id);
         }
         if let Ok(mut remote_forwards) = self.remote_forwards.lock() {
@@ -1888,7 +1936,7 @@ async fn connect_transport(
         prompt_context(&request.host, request.port, &request.username),
     )?;
     let host_key_policy = host_key_policy(request)?;
-    let options = SshConnectOptions {
+    let mut options = SshConnectOptions {
         host: request.host.clone(),
         port: request.port,
         host_key_policy,
@@ -1899,6 +1947,11 @@ async fn connect_transport(
         environment: request.environment.clone(),
         startup_directory: request.startup_directory.clone(),
         startup_command: request.startup_command.clone(),
+        extras: SshExtras {
+            compression: request.ssh.compression,
+            old_algorithms: request.ssh.old_algorithms,
+            ..Default::default()
+        },
     };
     let mut jump_options = Vec::with_capacity(request.jump_hosts.len());
     for jump in &request.jump_hosts {
@@ -1922,13 +1975,71 @@ async fn connect_transport(
             environment: Vec::new(),
             startup_directory: None,
             startup_command: None,
+            extras: SshExtras {
+                compression: jump.ssh.compression,
+                old_algorithms: jump.ssh.old_algorithms,
+                ..Default::default()
+            },
         });
     }
+    // The proxy of the session comes first, then the one of its first jump host.
+    let proxy = std::iter::once(&request.ssh)
+        .chain(request.jump_hosts.first().map(|jump| &jump.ssh))
+        .find_map(|options| options.proxy.as_ref())
+        .map(|proxy| native_proxy(vault, proxy))
+        .transpose()?;
+    jump_options
+        .first_mut()
+        .unwrap_or(&mut options)
+        .extras
+        .proxy = proxy;
     if jump_options.is_empty() {
         Ok(SshConnection::connect(options).await?)
     } else {
         Ok(SshConnection::connect_with_jump_chain(options, jump_options).await?)
     }
+}
+
+fn native_proxy(vault: &dyn CredentialLookup, proxy: &Proxy) -> Result<SshProxy, SshManagerError> {
+    let server = |server: &ProxyServer| {
+        let login = server
+            .username
+            .as_ref()
+            .map(|username| {
+                let secret = server
+                    .credential_ref
+                    .as_ref()
+                    .map(|reference| vault.get(&CredentialId::new(reference.clone())?))
+                    .transpose()?
+                    .map(|secret| SshSecret::from_zeroizing(secret.into_zeroizing()))
+                    .unwrap_or_else(|| SshSecret::new(""));
+                Ok::<_, SshManagerError>((username.clone(), secret))
+            })
+            .transpose()?;
+        Ok::<_, SshManagerError>(SshProxyServer {
+            host: server.host.clone(),
+            port: server.port,
+            login,
+        })
+    };
+    Ok(match proxy {
+        Proxy::Socks5(address) => SshProxy::Socks5(server(address)?),
+        Proxy::Http(address) => SshProxy::Http(server(address)?),
+        Proxy::Command { arguments } => {
+            let (program, arguments) = arguments.split_first().ok_or_else(|| {
+                SshManagerError::InvalidRequest("the proxy command is empty".into())
+            })?;
+            SshProxy::Command {
+                program: programs::resolve(program).ok_or_else(|| {
+                    SshManagerError::InvalidRequest(format!(
+                        "the program {program:?} of the proxy command was not found"
+                    ))
+                })?,
+                arguments: arguments.to_vec(),
+                path: Some(programs::search_path()),
+            }
+        }
+    })
 }
 
 fn server_alive_interval_duration(
@@ -2035,7 +2146,7 @@ fn host_key_policy_for(
     }
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
+pub(crate) fn expand_user_path(path: &str) -> PathBuf {
     if path == "~" {
         return std::env::home_dir().unwrap_or_else(|| PathBuf::from(path));
     }
@@ -2522,19 +2633,32 @@ async fn run_shell_operation(
     }
 }
 
+#[path = "mosh.rs"]
+pub mod mosh;
+
+#[path = "ftp_session.rs"]
+pub mod ftp;
+
+#[path = "saved_tunnels.rs"]
+pub mod saved_tunnels;
+
+#[path = "remote_files.rs"]
+mod remote_files;
+use remote_files::{FileServer, RemoteFiles};
+
 #[cfg(test)]
 #[path = "ssh_backpressure_test.rs"]
 mod backpressure_tests;
 
 fn spawn_session_operation(
     command: SshCommand,
-    connection: Arc<SshConnection>,
+    server: FileServer,
     workers: &mut JoinSet<()>,
 ) -> Option<SshCommand> {
     match command {
         SshCommand::ListDirectory { path, reply } => {
             workers.spawn(async move {
-                let result = list_remote_directory(&connection, path).await;
+                let result = list_remote_directory(&server, path).await;
                 let _ = reply.send(result);
             });
         }
@@ -2544,16 +2668,19 @@ fn spawn_session_operation(
             reply,
         } => {
             workers.spawn(async move {
-                let result = read_remote_text_file(&connection, path, encoding).await;
+                let result = read_remote_text_file(&server, path, encoding).await;
                 let _ = reply.send(result);
             });
         }
         SshCommand::CollectMonitor { reply } => {
             workers.spawn(async move {
-                let result = connection
-                    .remote_monitor_snapshot()
-                    .await
-                    .map_err(|error| error.to_string());
+                let result = match server {
+                    FileServer::Ssh(connection) => connection
+                        .remote_monitor_snapshot()
+                        .await
+                        .map_err(|error| error.to_string()),
+                    FileServer::Ftp(_) => Err("An FTP session has files only.".into()),
+                };
                 let _ = reply.send(result);
             });
         }
@@ -2566,7 +2693,7 @@ fn spawn_session_operation(
         } => {
             workers.spawn(async move {
                 let result =
-                    save_remote_text_file(&connection, path, expected_revision, content, encoding)
+                    save_remote_text_file(&server, path, expected_revision, content, encoding)
                         .await;
                 let _ = reply.send(result);
             });
@@ -2580,13 +2707,13 @@ fn spawn_session_operation(
         } => {
             workers.spawn(async move {
                 let result =
-                    save_remote_text_file_as(&connection, path, content, encoding, overwrite).await;
+                    save_remote_text_file_as(&server, path, content, encoding, overwrite).await;
                 let _ = reply.send(result);
             });
         }
         SshCommand::FileOperation { operation, reply } => {
             workers.spawn(async move {
-                let result = run_file_operation(&connection, operation).await;
+                let result = run_file_operation(&server, operation).await;
                 let _ = reply.send(result);
             });
         }
@@ -2711,7 +2838,7 @@ async fn drive_shell(
                             |event| manager.emit_tunnel(app, event)) else {
                             continue;
                         };
-                        let Some(command) = spawn_session_operation(command, Arc::clone(connection), workers) else {
+                        let Some(command) = spawn_session_operation(command, Arc::clone(connection).into(), workers) else {
                             continue;
                         };
                         let event_manager = manager.clone();
@@ -2741,7 +2868,7 @@ async fn drive_shell(
                         let transfer_connection = Arc::clone(connection);
                         let transfer_app = app.clone();
                         workers.spawn(async move {
-                            run_transfer(transfer_app, transfer_manager, transfer_connection, job, cancel).await;
+                            run_transfer(transfer_app, transfer_manager, transfer_connection.into(), job, cancel).await;
                         });
                     }
                     Some(_) => unreachable!("session operations are dispatched above"),
@@ -2774,24 +2901,21 @@ async fn drive_shell(
 }
 
 async fn list_remote_directory(
-    connection: &SshConnection,
+    server: &FileServer,
     path: String,
 ) -> Result<Vec<mobarust_ssh::RemoteEntry>, String> {
-    connection
+    server
         .list_directory(path)
         .await
         .map_err(|error| error.to_string())
 }
 
 async fn read_remote_text_file(
-    connection: &SshConnection,
+    server: &FileServer,
     path: String,
     encoding: mobarust_ssh::RemoteTextEncoding,
 ) -> Result<mobarust_ssh::RemoteTextDocument, String> {
-    let sftp = connection
-        .open_sftp()
-        .await
-        .map_err(|error| error.to_string())?;
+    let sftp = server.open().await.map_err(|error| error.to_string())?;
     let result = sftp
         .read_text_document_with_encoding(path, encoding)
         .await
@@ -2801,16 +2925,13 @@ async fn read_remote_text_file(
 }
 
 async fn save_remote_text_file(
-    connection: &SshConnection,
+    server: &FileServer,
     path: String,
     expected_revision: String,
     content: String,
     encoding: mobarust_ssh::RemoteTextEncoding,
 ) -> Result<mobarust_ssh::RemoteTextDocument, String> {
-    let sftp = connection
-        .open_sftp()
-        .await
-        .map_err(|error| error.to_string())?;
+    let sftp = server.open().await.map_err(|error| error.to_string())?;
     let result = sftp
         .save_text_document_with_encoding(path, &expected_revision, &content, encoding)
         .await
@@ -2820,16 +2941,13 @@ async fn save_remote_text_file(
 }
 
 async fn save_remote_text_file_as(
-    connection: &SshConnection,
+    server: &FileServer,
     path: String,
     content: String,
     encoding: mobarust_ssh::RemoteTextEncoding,
     overwrite: bool,
 ) -> Result<mobarust_ssh::RemoteTextDocument, String> {
-    let sftp = connection
-        .open_sftp()
-        .await
-        .map_err(|error| error.to_string())?;
+    let sftp = server.open().await.map_err(|error| error.to_string())?;
     let result = sftp
         .save_text_document_as(path, &content, encoding, overwrite)
         .await
@@ -2839,28 +2957,25 @@ async fn save_remote_text_file_as(
 }
 
 async fn run_file_operation(
-    connection: &SshConnection,
+    server: &FileServer,
     operation: SshFileOperation,
 ) -> Result<(), String> {
-    let sftp = connection
-        .open_sftp()
-        .await
-        .map_err(|error| error.to_string())?;
+    let sftp = server.open().await.map_err(|error| error.to_string())?;
     let result = match operation {
         SshFileOperation::Rename { from, to } => sftp
-            .rename(from, to)
+            .rename(&from, &to)
             .await
             .map_err(|error| error.to_string()),
         SshFileOperation::CreateDirectory { path } => sftp
-            .create_dir(path)
+            .create_dir(&path)
             .await
             .map_err(|error| error.to_string()),
         SshFileOperation::SetPermissions { path, permissions } => sftp
-            .set_permissions(path, permissions)
+            .set_permissions(&path, permissions)
             .await
             .map_err(|error| error.to_string()),
         SshFileOperation::Delete { path } => sftp
-            .remove_path(path)
+            .remove_path(&path)
             .await
             .map_err(|error| error.to_string()),
     };
@@ -3339,7 +3454,7 @@ async fn run_remote_forward(
 async fn run_transfer(
     app: AppHandle,
     manager: SshManager,
-    connection: Arc<SshConnection>,
+    server: FileServer,
     job: TransferJob,
     mut cancel: oneshot::Receiver<()>,
 ) {
@@ -3389,10 +3504,10 @@ async fn run_transfer(
         }
     };
 
-    let result = match (&job.protocol, &job.direction) {
-        (TransferProtocol::Sftp, TransferDirection::Download) => {
+    let result = match (&server, &job.protocol, &job.direction) {
+        (_, TransferProtocol::Sftp | TransferProtocol::Ftp, TransferDirection::Download) => {
             run_download(
-                &connection,
+                &server,
                 &job.remote_path,
                 &job.local_path,
                 job.overwrite,
@@ -3402,9 +3517,9 @@ async fn run_transfer(
             )
             .await
         }
-        (TransferProtocol::Sftp, TransferDirection::Upload) => {
+        (_, TransferProtocol::Sftp | TransferProtocol::Ftp, TransferDirection::Upload) => {
             run_upload(
-                &connection,
+                &server,
                 &job.remote_path,
                 &job.local_path,
                 job.overwrite,
@@ -3414,9 +3529,9 @@ async fn run_transfer(
             )
             .await
         }
-        (TransferProtocol::Scp, TransferDirection::Download) => {
+        (FileServer::Ssh(connection), TransferProtocol::Scp, TransferDirection::Download) => {
             run_scp_download(
-                &connection,
+                connection,
                 &job.remote_path,
                 &job.local_path,
                 job.overwrite,
@@ -3426,9 +3541,9 @@ async fn run_transfer(
             )
             .await
         }
-        (TransferProtocol::Scp, TransferDirection::Upload) => {
+        (FileServer::Ssh(connection), TransferProtocol::Scp, TransferDirection::Upload) => {
             run_scp_upload(
-                &connection,
+                connection,
                 &job.remote_path,
                 &job.local_path,
                 job.overwrite,
@@ -3437,6 +3552,9 @@ async fn run_transfer(
                 &mut emit_progress,
             )
             .await
+        }
+        (FileServer::Ftp(_), TransferProtocol::Scp, _) => {
+            Err(SshError::Scp("an FTP server has no SCP".into()))
         }
     };
 
@@ -3568,7 +3686,7 @@ where
 
     let mut file = open_local_upload_file(source).await?;
     let source_size = file.metadata().await.map_err(SshError::LocalIo)?.len();
-    let sftp = connection.open_sftp().await?;
+    let sftp = RemoteFiles::from(connection.open_sftp().await?);
     if sftp.try_exists(remote_path).await? {
         if let Err(error) = sftp.check_upload_destination(remote_path).await {
             let _ = sftp.close().await;
@@ -3618,7 +3736,7 @@ where
 }
 
 async fn run_download<F>(
-    connection: &SshConnection,
+    server: &FileServer,
     remote_path: &str,
     destination: &Path,
     overwrite: bool,
@@ -3629,7 +3747,7 @@ async fn run_download<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    let sftp = connection.open_sftp().await?;
+    let sftp = server.open_with_cancel(cancel).await?;
     let result = async {
         let (total, is_directory) = sftp.file_info(remote_path).await?;
         if is_directory {
@@ -3701,7 +3819,7 @@ where
 }
 
 async fn run_upload<F>(
-    connection: &SshConnection,
+    server: &FileServer,
     remote_path: &str,
     source: &Path,
     overwrite: bool,
@@ -3720,7 +3838,7 @@ where
                 "upload source is a directory; enable recursive transfer",
             )));
         }
-        let sftp = connection.open_sftp().await?;
+        let sftp = server.open_with_cancel(cancel).await?;
         let result = upload_directory(
             &sftp,
             source,
@@ -3743,7 +3861,7 @@ where
     }
     let mut file = open_local_upload_file(source).await?;
     let source_size = file.metadata().await.map_err(SshError::LocalIo)?.len();
-    let sftp = connection.open_sftp().await?;
+    let sftp = server.open_with_cancel(cancel).await?;
     if sftp.try_exists(remote_path).await? {
         if let Err(error) = sftp.check_upload_destination(remote_path).await {
             let _ = sftp.close().await;
@@ -3894,7 +4012,7 @@ struct FileTransferProgress<'a, F> {
 }
 
 async fn download_directory<F>(
-    sftp: &mobarust_ssh::SftpConnection,
+    sftp: &RemoteFiles,
     remote_root: &str,
     local_root: &Path,
     overwrite: bool,
@@ -3988,7 +4106,7 @@ async fn ensure_local_download_directory(path: &Path) -> Result<(), SshError> {
 }
 
 async fn collect_remote_files(
-    sftp: &mobarust_ssh::SftpConnection,
+    sftp: &RemoteFiles,
     remote_root: &str,
     local_root: &Path,
     cancel: &mut oneshot::Receiver<()>,
@@ -4003,7 +4121,7 @@ async fn collect_remote_files(
         check_transfer_cancelled(cancel)?;
         let entries = tokio::select! {
             _ = &mut *cancel => return Err(SshError::Cancelled),
-            result = sftp.read_dir(remote_directory.clone()) => result?,
+            result = sftp.read_dir(&remote_directory) => result?,
         };
         for entry in entries {
             seen = seen.saturating_add(1);
@@ -4032,7 +4150,7 @@ async fn collect_remote_files(
 }
 
 async fn download_file_atomically<F>(
-    sftp: &mobarust_ssh::SftpConnection,
+    sftp: &RemoteFiles,
     remote_path: &str,
     destination: &Path,
     total_size: Option<u64>,
@@ -4108,7 +4226,7 @@ where
 }
 
 async fn upload_directory<F>(
-    sftp: &mobarust_ssh::SftpConnection,
+    sftp: &RemoteFiles,
     local_root: &Path,
     remote_root: &str,
     overwrite: bool,
@@ -4217,7 +4335,7 @@ async fn collect_local_files(
 }
 
 async fn upload_file_atomically<F>(
-    sftp: &mobarust_ssh::SftpConnection,
+    sftp: &RemoteFiles,
     source: &Path,
     remote_path: &str,
     total_size: u64,
@@ -4256,10 +4374,7 @@ where
     Ok(copied)
 }
 
-async fn ensure_remote_directory(
-    sftp: &mobarust_ssh::SftpConnection,
-    path: &str,
-) -> Result<(), SshError> {
+async fn ensure_remote_directory(sftp: &RemoteFiles, path: &str) -> Result<(), SshError> {
     if path.trim().is_empty() || path == "." || path == "/" {
         return Ok(());
     }
@@ -4286,10 +4401,10 @@ async fn ensure_remote_directory(
         } else {
             format!("{current}/{component}")
         };
-        if !sftp.try_exists(current.clone()).await? {
-            sftp.create_dir(current.clone()).await?;
+        if !sftp.try_exists(&current).await? {
+            sftp.create_dir(&current).await?;
         }
-        if !sftp.is_real_directory(current.clone()).await? {
+        if !sftp.is_real_directory(&current).await? {
             return Err(SshError::Sftp(
                 "recursive upload refuses a remote symlink or non-directory component".into(),
             ));
@@ -4367,7 +4482,7 @@ fn remote_child_path(parent: &str, name: &str) -> String {
 }
 
 async fn upload_destination_exists(
-    sftp: &mobarust_ssh::SftpConnection,
+    sftp: &RemoteFiles,
     remote_path: &str,
     temporary: &str,
 ) -> Result<bool, SshError> {
@@ -5181,6 +5296,7 @@ mod tests {
                 pending_output: Vec::new(),
                 output_decoder: mobarust_core::Utf8OutputDecoder::default(),
                 connection: std::sync::Weak::new(),
+                files_only: false,
             },
         );
         commands
@@ -6145,6 +6261,7 @@ mod tests {
                     pending_output: Vec::new(),
                     output_decoder: Utf8OutputDecoder::default(),
                     connection: std::sync::Weak::new(),
+                    files_only: false,
                 },
             );
             let (close_observed, wait_for_close) = oneshot::channel();

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::SessionOptions;
+
 pub const MAX_SERVER_ALIVE_INTERVAL_SECONDS: u64 = 86_400;
 pub const MAX_SSH_JUMP_HOSTS: usize = 8;
 pub const DEFAULT_VNC_QUALITY: &str = "balanced";
@@ -41,6 +43,7 @@ pub enum Protocol {
     Telnet,
     Serial,
     Local,
+    Ftp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +326,8 @@ pub struct SessionRecord {
     pub telnet_profile: Option<TelnetProfile>,
     #[serde(default)]
     pub remote_desktop_profile: Option<RemoteDesktopProfile>,
+    #[serde(default, skip_serializing_if = "SessionOptions::is_default")]
+    pub options: SessionOptions,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -361,6 +366,10 @@ pub enum SessionValidationError {
     InvalidStartupDirectory,
     #[error("session startup command is invalid")]
     InvalidStartupCommand,
+    #[error("an FTP session needs a port and a user name, and signs in with a password or none")]
+    InvalidFtp,
+    #[error("{0}")]
+    InvalidSshOptions(&'static str),
 }
 
 impl std::fmt::Debug for SessionRecord {
@@ -398,6 +407,7 @@ impl std::fmt::Debug for SessionRecord {
             .field("serial_profile", &self.serial_profile)
             .field("telnet_profile", &self.telnet_profile)
             .field("remote_desktop_profile", &self.remote_desktop_profile)
+            .field("options", &self.options)
             .finish()
     }
 }
@@ -430,6 +440,7 @@ impl SessionRecord {
             serial_profile: None,
             telnet_profile: None,
             remote_desktop_profile: None,
+            options: Default::default(),
         }
     }
 
@@ -451,6 +462,10 @@ impl SessionRecord {
             self.startup_command.as_deref(),
         )?;
         validate_session_environment(&self.environment)?;
+        self.options
+            .ssh
+            .validate()
+            .map_err(SessionValidationError::InvalidSshOptions)?;
         validate_auth_method(&self.auth)?;
         for jump_host in &self.jump_host_profiles {
             validate_auth_method(&jump_host.auth)?;
@@ -472,6 +487,17 @@ impl SessionRecord {
             (Protocol::Telnet, None) => return Err(SessionValidationError::InvalidTelnetProfile),
             (_, Some(profile)) => profile.validate()?,
             (_, None) => {}
+        }
+        if self.protocol == Protocol::Ftp {
+            let named = self
+                .username
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty() && !name.chars().any(char::is_control));
+            let signs_in = matches!(self.auth, AuthMethod::None | AuthMethod::Password { .. });
+            let options = self.options.ftp.as_ref();
+            if !named || !signs_in || options.is_some_and(|options| !options.is_valid()) {
+                return Err(SessionValidationError::InvalidFtp);
+            }
         }
         if let Some(profile) = &self.remote_desktop_profile {
             profile.validate_for_protocol(self.protocol)?
@@ -634,6 +660,7 @@ mod tests {
             serial_profile: None,
             telnet_profile: None,
             remote_desktop_profile: None,
+            options: Default::default(),
         };
 
         assert_eq!(session.validate(), Err(SessionValidationError::MissingPort));

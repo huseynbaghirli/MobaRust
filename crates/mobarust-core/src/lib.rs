@@ -2,20 +2,27 @@
 //! SSH/SFTP adapters. Secrets intentionally never appear in these types.
 
 pub mod audit;
+pub mod forwards;
+pub mod ftp;
 pub mod lifecycle;
 pub mod r#macro;
+pub mod options;
 pub mod session;
 pub mod settings;
 pub mod snippet;
+pub mod ssh_options;
 pub mod terminal;
 pub mod transfer;
 
 pub use audit::{AuditEvent, AuditEventKind};
+pub use forwards::{ForwardKind, MAX_FORWARDS, MAX_SAVED_TUNNELS, PortForward, SavedTunnel};
+pub use ftp::{FtpOptions, FtpSecurity};
 pub use lifecycle::{ConnectionEvent, ConnectionLifecycle, ConnectionState, TransitionError};
 pub use r#macro::{
     MAX_MACRO_ACTIONS, MAX_MACRO_TEXT_BYTES, MAX_MACRO_WAIT_MILLISECONDS, MacroAction,
     MacroApprovalPolicy, MacroKey, MacroRecord, MacroValidationError,
 };
+pub use options::SessionOptions;
 pub use session::{
     AuthMethod, DEFAULT_VNC_QUALITY, JumpHostRecord, MAX_SERVER_ALIVE_INTERVAL_SECONDS,
     MAX_SESSION_ENVIRONMENT_ENTRIES, MAX_SESSION_ENVIRONMENT_NAME_BYTES,
@@ -29,6 +36,7 @@ pub use settings::{
     SettingsValidationError, SshSettings, TerminalSettings, ThemePreference,
 };
 pub use snippet::{SnippetRecord, SnippetValidationError};
+pub use ssh_options::{Mosh, OldAlgorithms, Proxy, ProxyServer, SshOptions, split_simple_command};
 pub use terminal::{
     MAX_TERMINAL_INPUT_BYTES, OutputBatcher, OutputChunk, TerminalInputError, Utf8OutputDecoder,
     validate_terminal_input,

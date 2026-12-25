@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::forwards::{MAX_SAVED_TUNNELS, SavedTunnel};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
@@ -172,6 +174,9 @@ pub struct AppSettings {
     pub ssh: SshSettings,
     #[serde(default)]
     pub network: NetworkSettings,
+    /// Tunnels that run without a tab. They name a session and hold no password.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<SavedTunnel>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -186,6 +191,8 @@ pub enum SettingsValidationError {
     InvalidConnectTimeout,
     #[error("diagnostic timeout must be between 50 and 60000 milliseconds")]
     InvalidDiagnosticTimeout,
+    #[error("{0}")]
+    InvalidTunnel(&'static str),
     #[error("scan concurrency must be between 1 and 128")]
     InvalidScanConcurrency,
     #[error("keyboard shortcut is invalid")]
@@ -213,6 +220,22 @@ impl AppSettings {
         }
         if !(1..=128).contains(&self.network.scan_concurrency) {
             return Err(SettingsValidationError::InvalidScanConcurrency);
+        }
+        if self.tunnels.len() > MAX_SAVED_TUNNELS {
+            return Err(SettingsValidationError::InvalidTunnel(
+                "there can be up to 200 saved tunnels",
+            ));
+        }
+        let mut tunnel_ids = HashSet::new();
+        for tunnel in &self.tunnels {
+            tunnel
+                .validate()
+                .map_err(SettingsValidationError::InvalidTunnel)?;
+            if !tunnel_ids.insert(tunnel.id) {
+                return Err(SettingsValidationError::InvalidTunnel(
+                    "two saved tunnels have the same id",
+                ));
+            }
         }
         let shortcuts = [
             &self.keyboard.new_terminal,

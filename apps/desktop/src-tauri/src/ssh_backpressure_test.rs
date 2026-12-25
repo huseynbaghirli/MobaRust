@@ -329,7 +329,7 @@ async fn blocked_shell_input_keeps_output_and_cancellation_live() {
                 host: "127.0.0.1".into(), port: address.port(),
                 host_key_policy: HostKeyPolicy::PinnedFingerprint(fingerprint), timeout: Duration::from_secs(5),
                 credentials: SshCredentials::password_secret("fixture", mobarust_ssh::Secret::from_zeroizing(password)),
-                keepalive_interval: None, x11: None, environment: Vec::new(), startup_directory: None, startup_command: None,
+                keepalive_interval: None, x11: None, environment: Vec::new(), startup_directory: None, startup_command: None, extras: Default::default(),
             }).await.unwrap();
             let (size, mut viewport) = watch::channel((80, 24));
             let (mut reader, writer) = open_shell_at_current_size(&connection, &viewport).await.unwrap().split();
@@ -590,6 +590,7 @@ async fn tunnel_workers_are_owned_and_joined_before_transport_cleanup() {
                     environment: Vec::new(),
                     startup_directory: None,
                     startup_command: None,
+                    extras: Default::default(),
                 })
                 .await
                 .unwrap(),
@@ -902,6 +903,7 @@ async fn finite_session_operations_settle_before_transport_cleanup() {
                     environment: Vec::new(),
                     startup_directory: None,
                     startup_command: None,
+                    extras: Default::default(),
                 })
                 .await
                 .unwrap(),
@@ -983,7 +985,7 @@ async fn finite_session_operations_settle_before_transport_cleanup() {
                     |_| panic!("finite action must not emit a tunnel event"),
                 )
                 .expect("an idle session must admit the operation");
-            assert!(spawn_session_operation(command, connection.clone(), &mut workers).is_none());
+            assert!(spawn_session_operation(command, connection.clone().into(), &mut workers).is_none());
             operation_entered.await.unwrap();
             assert!(!response.is_finished());
             let mut drain = Box::pin(manager.finish_session_operations("fixture", &mut workers));

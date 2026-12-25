@@ -45,6 +45,10 @@ connection. Confirmed forwarding and explicit approval refusal preserve the
 transport. Loopback regression: `cargo test --locked -p mobarust-ssh --test forwarding`.
 No upstream equivalent or upstream test-suite result is claimed.
 
+`verify_host_signature` in `src/client/kex.rs` checks RSA host key signatures
+with AWS-LC when the `rsa` feature is off. Regression: `old_devices_*`
+in `cargo test --locked -p mobarust-ssh --test local_sshd`.
+
 The workspace excludes this dependency from its own test targets, and its
 library test/doctest targets are disabled in the local manifest. Upstream
 examples, benchmarks, external tests, development dependencies, library/client

@@ -13,6 +13,7 @@ export function createSshAuthHandler(
   onError: (message: string) => void,
   /** Receives the single typed secret of a password-style challenge. */
   onSecret?: (secret: string) => void,
+  title = "SSH login",
 ): (event: SshAuthEvent) => void {
   const pending = new Map<string, AbortController>();
   return (event) => {
@@ -43,7 +44,7 @@ export function createSshAuthHandler(
         try {
           for (const prompt of event.prompts) {
             const response = await promptText(
-              [`SSH login: ${event.username}@${event.host}:${event.port}`, event.name && `Server challenge: ${event.name}`, event.instructions, event.name || event.instructions ? `Server prompt: ${prompt}` : prompt].filter(Boolean).join("\n"),
+              [`${title}: ${event.username}@${event.host}:${event.port}`, event.name && `Server challenge: ${event.name}`, event.instructions, event.name || event.instructions ? `Server prompt: ${prompt}` : prompt].filter(Boolean).join("\n"),
               "", { secret: true, signal: controller.signal },
             );
             if (response === null) {

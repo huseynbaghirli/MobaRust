@@ -30,7 +30,13 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod algorithms;
+mod mosh;
+mod proxy;
 mod rsa;
+
+pub use mosh::MoshServer;
+pub use proxy::{ProxyError, SshProxy, SshProxyServer};
 
 /// Keep a hostile keyboard-interactive server from multiplying a secret into
 /// an unbounded number of response allocations. The static-response path repeats
@@ -69,6 +75,16 @@ pub enum SshError {
     InvalidOptions,
     #[error("SSH jump chain cannot exceed 8 hosts")]
     TooManyJumpHosts,
+    #[error(transparent)]
+    Proxy(#[from] ProxyError),
+    #[error(
+        "This server only knows old, weak algorithms. To connect anyway, turn on \"{0}\" under \"Old devices\" in the settings of the session."
+    )]
+    OldAlgorithms(&'static str),
+    #[error("MobaRust and the server have no {0} in common. The server offers: {1}")]
+    NoCommonAlgorithm(&'static str, String),
+    #[error("{0}")]
+    Mosh(String),
     #[error(
         "SSH host key rejected. Observed fingerprint {fingerprint}. Verify the server's key before retrying."
     )]
@@ -155,6 +171,9 @@ pub enum SshError {
     RemoteMonitorUnsupported,
     #[error("The SFTP operation failed. Check the remote path, permissions and available space.")]
     Sftp(String),
+    /// What another kind of file server said, in words for the user.
+    #[error("{0}")]
+    FileServer(String),
     #[error(
         "SFTP could not find the path. Refresh the directory and check the file or folder name."
     )]
@@ -532,6 +551,10 @@ impl Secret {
         &self.0
     }
 
+    pub fn into_zeroizing(self) -> Zeroizing<String> {
+        self.0
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -712,6 +735,16 @@ impl SshCredentials {
     }
 }
 
+/// What a connection asks for beyond the usual.
+#[derive(Default)]
+pub struct SshExtras {
+    /// How this connection leaves the computer. Hops after the first one travel
+    /// inside the hop before them and have none.
+    pub proxy: Option<SshProxy>,
+    pub compression: bool,
+    pub old_algorithms: mobarust_core::OldAlgorithms,
+}
+
 pub struct SshConnectOptions {
     pub host: String,
     pub port: u16,
@@ -728,6 +761,7 @@ pub struct SshConnectOptions {
     /// included in Debug output or logs.
     pub startup_directory: Option<String>,
     pub startup_command: Option<String>,
+    pub extras: SshExtras,
 }
 
 /// A complete SSH connection description for one hop in a jump chain. The
@@ -771,6 +805,7 @@ impl fmt::Debug for SshConnectOptions {
                 "startup_command_configured",
                 &self.startup_command.is_some(),
             )
+            .field("proxy", &self.extras.proxy.is_some())
             .finish()
     }
 }
@@ -910,6 +945,8 @@ pub struct SshConnection {
     environment: Vec<(String, String)>,
     startup_directory: Option<String>,
     startup_command: Option<String>,
+    /// Where the connection goes, unless a proxy or jump host is between.
+    peer: Option<std::net::IpAddr>,
 }
 
 // A global forward request can take effect even if its reply future is dropped.
@@ -946,7 +983,13 @@ pub async fn inspect_host_key(
     } = inspection_connection_parts(&options);
     let connect = tokio::time::timeout(
         options.timeout,
-        connect_to_host(config, &options.host, options.port, handler),
+        connect_to_host(
+            config,
+            &options.host,
+            options.port,
+            handler,
+            &Default::default(),
+        ),
     )
     .await;
     let handle = map_connect_result(connect, Arc::clone(&observed_fingerprint))?;
@@ -1202,7 +1245,7 @@ where
 }
 
 impl SshConnection {
-    pub async fn connect(options: SshConnectOptions) -> Result<Self, SshError> {
+    pub async fn connect(mut options: SshConnectOptions) -> Result<Self, SshError> {
         validate_options(&options)?;
         let ConnectionParts {
             observed_fingerprint,
@@ -1211,13 +1254,33 @@ impl SshConnection {
             forwarded_channels,
             x11_channels,
         } = connection_parts(&options);
-        let connect = tokio::time::timeout(
-            options.timeout,
-            connect_to_host(config, &options.host, options.port, handler),
-        )
-        .await;
-        let handle = map_connect_result(connect, observed_fingerprint)?;
-        Self::finish_authenticated(options, handle, None, forwarded_channels, x11_channels).await
+        let peer = std::sync::OnceLock::new();
+        let handle = if let Some(proxy) = options.extras.proxy.take() {
+            let complaint = proxy::Complaint::default();
+            let (host, port) = (options.host.clone(), options.port);
+            let username = options.credentials.username().to_owned();
+            let connect = tokio::time::timeout(options.timeout, async {
+                let stream = proxy.open(&host, port, &username, &complaint).await?;
+                client::connect_stream(config, stream, handler).await
+            })
+            .await;
+            match map_connect_result(connect, observed_fingerprint) {
+                Ok(handle) => handle,
+                Err(error) => return Err(proxy.explain(error, &complaint).await),
+            }
+        } else {
+            let connect = tokio::time::timeout(
+                options.timeout,
+                connect_to_host(config, &options.host, options.port, handler, &peer),
+            )
+            .await;
+            map_connect_result(connect, observed_fingerprint)?
+        };
+        let mut connection =
+            Self::finish_authenticated(options, handle, None, forwarded_channels, x11_channels)
+                .await?;
+        connection.peer = peer.into_inner();
+        Ok(connection)
     }
 
     /// Connects through one or more already described jump hosts. Every hop
@@ -1357,6 +1420,7 @@ impl SshConnection {
             environment,
             startup_directory,
             startup_command,
+            peer: None,
         })
     }
 
@@ -1477,7 +1541,11 @@ impl SshConnection {
     /// API: the frontend can request monitoring, but cannot provide shell text.
     pub async fn remote_monitor_snapshot(&self) -> Result<RemoteMonitorSnapshot, SshError> {
         let output = self
-            .exec_bounded(REMOTE_MONITOR_COMMAND, REMOTE_MONITOR_OUTPUT_LIMIT)
+            .exec_bounded(
+                REMOTE_MONITOR_COMMAND,
+                REMOTE_MONITOR_OUTPUT_LIMIT,
+                REMOTE_MONITOR_TIMEOUT,
+            )
             .await?;
         if let Some(status) = output.exit_status
             && status != 0
@@ -1491,8 +1559,9 @@ impl SshConnection {
         &self,
         command: &[u8],
         output_limit: usize,
+        limit: Duration,
     ) -> Result<RemoteCommandOutput, SshError> {
-        tokio::time::timeout(REMOTE_MONITOR_TIMEOUT, async {
+        tokio::time::timeout(limit, async {
             let channel = self
                 .handle
                 .channel_open_session()
@@ -1924,6 +1993,17 @@ impl SshConnection {
         self.forwarded_channels.lock().await.recv().await
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// Returns when this connection is gone. An idle one has no other sign of it.
+    pub async fn closed(&self) {
+        while !self.handle.is_closed() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     pub fn x11_display(&self) -> Option<X11Display> {
         self.x11.as_ref().map(|options| options.display.clone())
     }
@@ -2195,6 +2275,7 @@ fn connection_parts(options: &SshConnectOptions) -> ConnectionParts {
         false,
         options.keepalive_interval,
         options.x11.is_some(),
+        &options.extras,
     )
 }
 
@@ -2209,6 +2290,7 @@ fn inspection_connection_parts(options: &SshFingerprintOptions) -> ConnectionPar
         true,
         None,
         false,
+        &SshExtras::default(),
     )
 }
 
@@ -2219,6 +2301,7 @@ fn connection_parts_for(
     inspection_only: bool,
     keepalive_interval: Option<Duration>,
     x11_enabled: bool,
+    extras: &SshExtras,
 ) -> ConnectionParts {
     let observed_fingerprint = Arc::new(Mutex::new(None));
     let (forwarded_sender, forwarded_receiver) = mpsc::channel(MAX_QUEUED_FORWARDED_CHANNELS);
@@ -2239,6 +2322,8 @@ fn connection_parts_for(
         keepalive_interval,
         // Send each key at once instead of waiting for the last one's ACK.
         nodelay: true,
+        preferred: algorithms::preferred(extras),
+        gex: algorithms::group_exchange(extras),
         ..Default::default()
     });
     ConnectionParts {
@@ -2255,6 +2340,7 @@ async fn connect_to_host(
     host: &str,
     port: u16,
     handler: ClientHandler,
+    peer: &std::sync::OnceLock<std::net::IpAddr>,
 ) -> anyhow::Result<client::Handle<ClientHandler>> {
     let addresses: Vec<_> = tokio::net::lookup_host((host, port))
         .await
@@ -2263,7 +2349,16 @@ async fn connect_to_host(
     if addresses.is_empty() {
         return Err(SshError::DnsFailure.into());
     }
-    client::connect(config, addresses.as_slice(), handler).await
+    let stream = tokio::net::TcpStream::connect(addresses.as_slice())
+        .await
+        .map_err(russh::Error::IO)?;
+    if config.nodelay {
+        let _ = stream.set_nodelay(true);
+    }
+    if let Ok(address) = stream.peer_addr() {
+        let _ = peer.set(address.ip());
+    }
+    client::connect_stream(config, stream, handler).await
 }
 
 fn map_connect_result(
@@ -2308,6 +2403,7 @@ fn map_connect_error(error: anyhow::Error) -> SshError {
         return match error {
             russh::Error::IO(error) => map_io_connect_error(error),
             russh::Error::ConnectionTimeout => SshError::Timeout,
+            russh::Error::NoCommonAlgo { kind, theirs, .. } => algorithms::no_common(kind, theirs),
             russh::Error::HUP | russh::Error::Disconnect => SshError::ConnectionFailed,
             _ => SshError::Handshake("SSH handshake failed".into()),
         };
@@ -3642,7 +3738,7 @@ fn saved_text_document(
     }
 }
 
-fn text_revision(content: &[u8]) -> String {
+pub fn text_revision(content: &[u8]) -> String {
     use std::fmt::Write as _;
     let digest = Sha256::digest(content);
     let mut revision = String::from("sha256:");
@@ -3652,7 +3748,7 @@ fn text_revision(content: &[u8]) -> String {
     revision
 }
 
-fn decode_remote_text(bytes: &[u8], encoding: RemoteTextEncoding) -> Result<String, SshError> {
+pub fn decode_remote_text(bytes: &[u8], encoding: RemoteTextEncoding) -> Result<String, SshError> {
     match encoding {
         RemoteTextEncoding::Utf8 => {
             String::from_utf8(bytes.to_vec()).map_err(|_| SshError::RemoteFileNotUtf8)
@@ -3668,7 +3764,10 @@ fn decode_remote_text(bytes: &[u8], encoding: RemoteTextEncoding) -> Result<Stri
     }
 }
 
-fn encode_remote_text(content: &str, encoding: RemoteTextEncoding) -> Result<Vec<u8>, SshError> {
+pub fn encode_remote_text(
+    content: &str,
+    encoding: RemoteTextEncoding,
+) -> Result<Vec<u8>, SshError> {
     match encoding {
         RemoteTextEncoding::Utf8 => Ok(content.as_bytes().to_vec()),
         RemoteTextEncoding::Windows1252 => {
@@ -3887,16 +3986,13 @@ async fn read_directory_entries(
     let deadline = tokio::time::Instant::now() + FILE_OPERATION_TIMEOUT;
     let mut result = Ok(());
     loop {
-        let reply =
-            match tokio::time::timeout_at(deadline, session.readdir(handle))
-                .await
-            {
-                Ok(reply) => reply,
-                Err(_) => {
-                    result = Err(SshError::Timeout);
-                    break;
-                }
-            };
+        let reply = match tokio::time::timeout_at(deadline, session.readdir(handle)).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                result = Err(SshError::Timeout);
+                break;
+            }
+        };
         match reply {
             Ok(batch) => {
                 if let Err(error) = validate_sftp_directory_batch(batch.files.len()) {
@@ -3916,9 +4012,7 @@ async fn read_directory_entries(
                         text_bytes = text_bytes
                             .saturating_add(path.len())
                             .saturating_add(file.filename.len())
-                            .saturating_add(usize::from(
-                                !path.is_empty() && !path.ends_with('/'),
-                            ));
+                            .saturating_add(usize::from(!path.is_empty() && !path.ends_with('/')));
                     }
                     if let Err(error) = ensure_sftp_directory_capacity(
                         entries.len().saturating_add(usize::from(!dot_entry)),
@@ -4520,6 +4614,7 @@ mod tests {
             environment: Vec::new(),
             startup_directory: None,
             startup_command: None,
+            extras: Default::default(),
         };
 
         let parts = connection_parts(&options);
@@ -4544,6 +4639,7 @@ mod tests {
             environment: Vec::new(),
             startup_directory: None,
             startup_command: None,
+            extras: Default::default(),
         };
         let jumps = (0..=MAX_SSH_JUMP_HOSTS).map(|_| options()).collect();
         assert!(matches!(
@@ -4600,6 +4696,7 @@ mod tests {
             environment: vec![("MOBARUST_FIXTURE".into(), "do-not-print-me".into())],
             startup_directory: Some("/srv/fixture-secret".into()),
             startup_command: Some("printf startup-secret".into()),
+            extras: Default::default(),
         };
         let debug = format!("{options:?}");
         assert!(debug.contains("environment_count: 1"));
